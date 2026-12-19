@@ -1,0 +1,202 @@
+/* WinFerry shared-memory protocol (Phase 1, version 1)
+ *
+ * The Windows agent allocates a 64 MiB AWE buffer (locked physical pages), stamps page headers
+ * (WFBUF001) and publishes the PFN list to D:\winferry\run\shm.txt.  The Linux daemon maps the
+ * QEMU guest RAM memfd and translates each 4 KiB buffer page via its PFN; all rings live in the
+ * AWE buffer and are addressed by byte offset from the start of that buffer.
+ */
+#ifndef WINFERRY_PROTOCOL_H
+#define WINFERRY_PROTOCOL_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define WF_PROTO_MAGIC_CTL   "WFCTL001"
+#define WF_PROTO_MAGIC_BUF   "WFBUF001"
+#define WF_PROTO_VERSION     1u
+#define WF_PAGE_SIZE         4096u
+#define WF_AWE_SIZE_MB       64u
+#define WF_AWE_SIZE_BYTES    (WF_AWE_SIZE_MB * 1024u * 1024u)
+#define WF_AWE_TOTAL_PAGES   (WF_AWE_SIZE_BYTES / WF_PAGE_SIZE)
+
+/* Layout inside the 64 MiB AWE buffer (all offsets are 4096-aligned). */
+#define WF_CTL_OFF           0u
+#define WF_EVT_OFF           4096u
+#define WF_EVT_CAP           256u
+#define WF_EVT_SIZE          320u
+#define WF_CMD_OFF           90112u   /* 4096 + 256*320 rounded up to page */
+#define WF_CMD_CAP           256u
+#define WF_CMD_SIZE          64u
+#define WF_INPUT_OFF         110592u  /* 27 * 4096 */
+#define WF_INPUT_CAP         1024u
+#define WF_INPUT_SIZE        48u
+#define WF_FRAME_OFF         163840u  /* 40 * 4096 */
+#define WF_FRAME_CAP         256u
+#define WF_FRAME_SIZE        128u
+#define WF_DATA_OFF          1048576u /* 1 MiB */
+#define WF_DATA_SIZE         (48u * 1024u * 1024u)
+
+/* Offsets inside WfControl (used by Python side). */
+#define WF_CTL_EVT_HEAD      64u
+#define WF_CTL_EVT_TAIL      128u
+#define WF_CTL_CMD_HEAD      192u
+#define WF_CTL_CMD_TAIL      256u
+#define WF_CTL_INPUT_HEAD    320u
+#define WF_CTL_INPUT_TAIL    384u
+#define WF_CTL_FRAME_HEAD    448u
+#define WF_CTL_FRAME_TAIL    512u
+#define WF_CTL_DATA_HEAD     576u
+#define WF_CTL_DATA_TAIL     640u
+#define WF_CTL_HEARTBEAT_MS  704u
+#define WF_CTL_AGENT_PID     768u
+#define WF_CTL_SESSION_STATE 832u
+#define WF_CTL_SESSION_NAME  896u
+
+/* Window event types */
+#define WF_EVT_WINDOW_ADD     1u
+#define WF_EVT_WINDOW_UPDATE  2u
+#define WF_EVT_WINDOW_REMOVE  3u
+
+/* Event flags */
+#define WF_EVTF_VISIBLE       0x1u
+#define WF_EVTF_MINIMIZED     0x2u
+#define WF_EVTF_MAXIMIZED     0x4u
+#define WF_EVTF_TOOLWINDOW    0x8u
+#define WF_EVTF_CAPTURE_FAIL  0x80000000u
+
+/* Command types (host -> agent) */
+#define WF_CMD_CAPTURE_START  1u
+#define WF_CMD_CAPTURE_STOP   2u
+#define WF_CMD_WINDOW_CLOSE   3u
+#define WF_CMD_WINDOW_MINIMIZE 4u
+#define WF_CMD_WINDOW_FOCUS   5u
+#define WF_CMD_WINDOW_SET_RECT 6u  /* a=x, b=y, c=outer width, d=outer height (guest screen pixels) */
+#define WF_CMD_HELLO          7u
+
+/* Input event types (host -> agent) */
+#define WF_INPUT_KEY          1u
+#define WF_INPUT_TEXT         2u
+#define WF_INPUT_MOUSE_MOVE   3u
+#define WF_INPUT_MOUSE_BUTTON 4u
+#define WF_INPUT_MOUSE_WHEEL  5u
+#define WF_INPUT_FOCUS        6u
+/* input flags */
+#define WF_INPUTF_KEYUP       0x1u
+#define WF_INPUTF_EXTENDED    0x2u
+#define WF_INPUTF_BUTTON_DOWN 0x4u
+
+/* Frame descriptor types / formats */
+#define WF_FRAME_FULL         1u
+#define WF_FMT_BGRA8          1u
+
+#pragma pack(push, 1)
+
+typedef struct WfControl {
+    char     magic[8];
+    uint32_t version;
+    uint32_t page_size;
+    uint32_t total_pages;
+    uint32_t buffer_id;
+    uint32_t evt_off, evt_cap;
+    uint32_t cmd_off, cmd_cap;
+    uint32_t input_off, input_cap;
+    uint32_t frame_off, frame_cap;
+    uint32_t data_off, data_size;
+
+    volatile uint64_t evt_head;   uint8_t _pad_evt_head[56];
+    volatile uint64_t evt_tail;   uint8_t _pad_evt_tail[56];
+    volatile uint64_t cmd_head;   uint8_t _pad_cmd_head[56];
+    volatile uint64_t cmd_tail;   uint8_t _pad_cmd_tail[56];
+    volatile uint64_t input_head; uint8_t _pad_input_head[56];
+    volatile uint64_t input_tail; uint8_t _pad_input_tail[56];
+    volatile uint64_t frame_head; uint8_t _pad_frame_head[56];
+    volatile uint64_t frame_tail; uint8_t _pad_frame_tail[56];
+    volatile uint64_t data_head;  uint8_t _pad_data_head[56];
+    volatile uint64_t data_tail;  uint8_t _pad_data_tail[56];
+    volatile uint64_t heartbeat_ms; uint8_t _pad_heartbeat[56];
+    volatile uint64_t agent_pid;  uint8_t _pad_agent_pid[56];
+    uint32_t session_state;
+    uint8_t  _pad_session_state[60];
+    char     session_name[32];
+    uint8_t  _pad[4096 - 928];
+} WfControl;
+
+typedef struct WfEvent {
+    uint32_t type;
+    uint32_t flags;
+    uint64_t window_id;
+    uint32_t pid;
+    uint32_t reserved;
+    int32_t  wx, wy, ww, wh;   /* outer window rect in guest screen coordinates */
+    int32_t  cx, cy, cw, ch;   /* client area offset inside outer rect + client size */
+    uint32_t dpi;
+    int32_t  caret_x, caret_y, caret_w, caret_h; /* text caret rect in client coords; w/h <= 0 = unavailable */
+    char     title[184];       /* UTF-8, NUL padded */
+    char     cls[52];          /* window class name UTF-8 */
+    uint8_t  pad[8];
+} WfEvent;
+
+typedef struct WfCommand {
+    uint32_t type;
+    uint32_t flags;
+    uint64_t window_id;
+    int32_t  a, b, c, d;
+    uint32_t reserved[8];
+} WfCommand;
+
+typedef struct WfInputEvent {
+    uint32_t type;
+    uint32_t flags;
+    uint64_t window_id;
+    int32_t  a, b, c, d;
+    uint32_t pad[4];
+} WfInputEvent;
+
+typedef struct WfFrameDesc {
+    uint32_t type;
+    uint32_t format;
+    uint64_t window_id;
+    uint32_t seq;
+    uint32_t width;
+    uint32_t height;
+    uint32_t data_off;     /* offset inside data ring */
+    uint32_t data_len;
+    uint32_t reserved0;
+    int32_t  wx, wy, ww, wh;
+    int32_t  cx, cy, cw, ch;
+    uint64_t timestamp_ms;
+    uint8_t  pad[128 - 80];
+} WfFrameDesc;
+
+#pragma pack(pop)
+
+#if defined(__cplusplus)
+static_assert(sizeof(WfControl) == 4096, "WfControl size");
+static_assert(sizeof(WfEvent) == WF_EVT_SIZE, "WfEvent size");
+static_assert(sizeof(WfCommand) == WF_CMD_SIZE, "WfCommand size");
+static_assert(sizeof(WfInputEvent) == WF_INPUT_SIZE, "WfInputEvent size");
+static_assert(sizeof(WfFrameDesc) == WF_FRAME_SIZE, "WfFrameDesc size");
+static_assert(offsetof(WfControl, evt_head) == WF_CTL_EVT_HEAD, "evt_head offset");
+static_assert(offsetof(WfControl, evt_tail) == WF_CTL_EVT_TAIL, "evt_tail offset");
+static_assert(offsetof(WfControl, cmd_head) == WF_CTL_CMD_HEAD, "cmd_head offset");
+static_assert(offsetof(WfControl, input_head) == WF_CTL_INPUT_HEAD, "input_head offset");
+static_assert(offsetof(WfControl, frame_head) == WF_CTL_FRAME_HEAD, "frame_head offset");
+static_assert(offsetof(WfControl, data_head) == WF_CTL_DATA_HEAD, "data_head offset");
+static_assert(offsetof(WfControl, heartbeat_ms) == WF_CTL_HEARTBEAT_MS, "heartbeat offset");
+static_assert(offsetof(WfControl, session_name) == WF_CTL_SESSION_NAME, "session_name offset");
+#else
+_Static_assert(sizeof(WfControl) == 4096, "WfControl size");
+_Static_assert(sizeof(WfEvent) == WF_EVT_SIZE, "WfEvent size");
+_Static_assert(sizeof(WfCommand) == WF_CMD_SIZE, "WfCommand size");
+_Static_assert(sizeof(WfInputEvent) == WF_INPUT_SIZE, "WfInputEvent size");
+_Static_assert(sizeof(WfFrameDesc) == WF_FRAME_SIZE, "WfFrameDesc size");
+#endif
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* WINFERRY_PROTOCOL_H */

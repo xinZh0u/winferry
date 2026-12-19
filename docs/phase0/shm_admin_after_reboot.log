@@ -1,0 +1,33 @@
+SHM_SPIKE_START
+--- buffer 64 MiB ---
+SeLockMemoryPrivilege enabled=1
+working_set before: min=0 MB max=1 MB
+SetProcessWorkingSetSize(64 MB, 192 MB) ok=1 err=0
+VirtualLock(64 MB) ok=0 err=1453
+working_set=67 MB peak=67 MB pagefile=64 MB
+buffer_addr=00000123d4660000 first_page_index=0 last_page_index=16383 marker=7
+LOCK_RESULT size_mb=64 locked=0 err=1453
+--- buffer 256 MiB ---
+SeLockMemoryPrivilege enabled=1
+working_set before: min=64 MB max=192 MB
+SetProcessWorkingSetSize(256 MB, 576 MB) ok=1 err=0
+VirtualLock(256 MB) ok=0 err=1453
+working_set=259 MB peak=259 MB pagefile=257 MB
+buffer_addr=00000123d4660000 first_page_index=0 last_page_index=65535 marker=7
+LOCK_RESULT size_mb=256 locked=0 err=1453
+--- AWE buffer 64 MiB (16384 pages of 4096) ---
+SeLockMemoryPrivilege enabled=1
+AllocateUserPhysicalPages ok=1 err=0 got=16384/16384
+MapUserPhysicalPages ok=1 err=0 addr=00000123d4660000
+AWE_READY buffer_id=101 size_mb=64 pages=16384 addr=00000123d4660000 marker=7
+AWE_PFN first=2f99 last=376515 (unique_regions_unknown)
+AWE_FREED buffer_id=101
+--- AWE buffer 256 MiB (65536 pages of 4096) ---
+SeLockMemoryPrivilege enabled=1
+AllocateUserPhysicalPages ok=1 err=0 got=65536/65536
+MapUserPhysicalPages ok=1 err=0 addr=00000123d4660000
+AWE_READY buffer_id=102 size_mb=256 pages=65536 addr=00000123d4660000 marker=7
+AWE_PFN first=2f99 last=376690 (unique_regions_unknown)
+AWE_FREED buffer_id=102
+SHM_SPIKE_DONE vlock64=0 vlock256=0 awe64=1 awe256=1
+EXIT=0 

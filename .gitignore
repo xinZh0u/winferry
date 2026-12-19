@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Build artifacts
+/helper/winferry-shm-helper
+*.o
+*.exe
+*.dll
+
+# Large capture dumps
+*.bmp

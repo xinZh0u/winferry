@@ -1,0 +1,19 @@
+[Unit]
+Description=WinFerry shared-memory helper (guest RAM memfd broker for libvirt QEMU)
+After=libvirtd.service
+ConditionPathExists=/dev/kvm
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/winferry-shm-helper --socket /run/winferry/shm-helper.sock --allow-uid 1000 --vm-name win10-phys --min-size-mb 1024 --max-size-mb 65536
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+RuntimeDirectory=winferry
+RuntimeDirectoryMode=0755
+
+[Install]
+WantedBy=multi-user.target

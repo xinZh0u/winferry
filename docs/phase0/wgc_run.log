@@ -1,0 +1,84 @@
+--- visible windows (15) ---
+hwnd=0x0000000000030426 pid=11524 exe=notepad.exe class=Notepad rect=1440x759 title=无标题 - 记事本
+hwnd=0x00000000000603be pid=14036 exe=cmd.exe class=ConsoleWindowClass rect=993x519 title=C:\Windows\system32\cmd.exe
+hwnd=0x0000000000030390 pid=4600 exe=notepad.exe class=Notepad rect=1440x759 title=无标题 - 记事本
+hwnd=0x00000000000304c0 pid=5016 exe=notepad.exe class=Notepad rect=1440x759 title=无标题 - 记事本
+hwnd=0x00000000000701de pid=12740 exe=msiexec.exe class=#32770 rect=269x169 title=SOLIDWORKS
+hwnd=0x00000000000203c6 pid=6592 exe=explorer.exe class=#32770 rect=408x161 title=SOLIDWORKS 2026 SP04.1
+hwnd=0x0000000000030466 pid=14184 exe=CalculatorApp.exe class=Windows.UI.Core.CoreWindow rect=1104x513 title=计算器
+hwnd=0x00000000000304f8 pid=1308 exe=ApplicationFrameHost.exe class=ApplicationFrameWindow rect=1120x554 title=计算器
+hwnd=0x00000000000104d8 pid=7128 exe=SystemSettings.exe class=Windows.UI.Core.CoreWindow rect=1290x888 title=设置
+hwnd=0x00000000000503a4 pid=1308 exe=ApplicationFrameHost.exe class=ApplicationFrameWindow rect=1306x897 title=设置
+hwnd=0x000000000002028a pid=9360 exe=Microsoft.Media.Player.exe class=Windows.UI.Core.CoreWindow rect=1920x1040 title=媒体播放器
+hwnd=0x0000000000040152 pid=1308 exe=ApplicationFrameHost.exe class=ApplicationFrameWindow rect=1936x1056 title=媒体播放器
+hwnd=0x000000000002007e pid=8952 exe=TextInputHost.exe class=Windows.UI.Core.CoreWindow rect=1920x1080 title=Microsoft Text Input Application
+hwnd=0x00000000000503e0 pid=9320 exe=Feishu.exe class=Chrome_WidgetWin_1 rect=160x28 title=飞书
+hwnd=0x0000000000010112 pid=6592 exe=explorer.exe class=Progman rect=1920x1080 title=Program Manager
+chosen hwnd=0x0000000000030426 pid=11524 class=Notepad title=无标题 - 记事本
+d3d11 feature_level=0xb000
+item size=1440x759
+CreateFreeThreaded hr=0x00000000
+capture started
+  frame tex 1440x759 fmt=87 cs=1426x752
+staging 1440x759 fmt=87 hr=0x00000000
+frame #1 size=1440x759 t=0.062s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #2 size=1440x759 t=0.079s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #3 size=1440x759 t=0.083s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #4 size=1440x759 t=0.099s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #5 size=1440x759 t=0.116s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #6 size=1440x759 t=0.131s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #7 size=1440x759 t=0.162s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #8 size=1440x759 t=0.194s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #9 size=1440x759 t=0.211s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #10 size=1440x759 t=0.227s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #11 size=1440x759 t=0.243s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #12 size=1440x759 t=0.274s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #13 size=1440x759 t=0.289s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #14 size=1440x759 t=0.321s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #15 size=1440x759 t=0.337s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #16 size=1440x759 t=0.368s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #17 size=1440x759 t=0.383s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #18 size=1440x759 t=0.415s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #19 size=1440x759 t=0.446s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #20 size=1440x759 t=0.477s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #21 size=1440x759 t=0.493s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #22 size=1440x759 t=0.524s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #23 size=1440x759 t=0.539s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #24 size=1440x759 t=0.586s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #25 size=1440x759 t=0.589s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #26 size=1440x759 t=0.618s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #27 size=1440x759 t=0.635s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #28 size=1440x759 t=0.664s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #29 size=1440x759 t=0.696s px0=191919a8
+  frame tex 1440x759 fmt=87 cs=1426x752
+frame #30 size=1440x759 t=0.712s px0=191919a8
+CAPTURE_RESULT frames=30 elapsed=0.714s fps=42.0 saved=1 bmp=D:\winferry\spike\notepad.bmp size=1440x759
+EXIT=0 
