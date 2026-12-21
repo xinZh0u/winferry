@@ -9,7 +9,7 @@
  * memory-backend-memfd, validates permissions on the fd, and only exports a memfd whose size
  * falls inside [--min-size-mb, --max-size-mb]. It never opens arbitrary paths on request.
  *
- * Usage: winferry-shm-helper [--socket PATH] [--allow-uid UID] [--vm-name NAME]
+ * Usage: winferry-shm-helper [--socket PATH] [--allow-uid UID] [--vm-name NAME[,NAME...]]
  *                            [--min-size-mb N] [--max-size-mb N]
  */
 #define _GNU_SOURCE
@@ -102,10 +102,20 @@ static int find_memfd(pid_t pid, int *out_fd, uint64_t *out_size, char *err, siz
     for (size_t i = 0; i < clen; i++) if (cmdline[i] == 0) cmdline[i] = ' ';
     cmdline[clen] = 0;
     if (g_vm_name && g_vm_name[0]) {
-        char needle[256];
-        snprintf(needle, sizeof(needle), "guest=%s", g_vm_name);
-        if (!strstr(cmdline, needle)) {
-            snprintf(err, errcap, "pid %d is not guest %s", (int)pid, g_vm_name); return -1;
+        /* --vm-name accepts a comma-separated allowlist so one helper can serve both the
+         * Windows 10 and Windows 11 libvirt domains. */
+        char allowed[512];
+        snprintf(allowed, sizeof(allowed), "%s", g_vm_name);
+        int matched = 0;
+        for (char *save = NULL, *name = strtok_r(allowed, ",", &save);
+             name; name = strtok_r(NULL, ",", &save)) {
+            char needle[256];
+            snprintf(needle, sizeof(needle), "guest=%s", name);
+            if (strstr(cmdline, needle)) { matched = 1; break; }
+        }
+        if (!matched) {
+            snprintf(err, errcap, "pid %d is not an allowed guest (%s)", (int)pid, g_vm_name);
+            return -1;
         }
     }
 

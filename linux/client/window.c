@@ -287,6 +287,7 @@ static AppIdentity *load_app_identity(const App *app, guint32 pid) {
         g_free(text);
     }
     g_free(meta_path); g_free(data); g_free(err);
+    data = NULL; len = 0; err = NULL;
     if (!id->app_id || !*id->app_id) return id;
     if (g_hash_table_contains(g_app_assets_done, id->app_id)) return id;
 

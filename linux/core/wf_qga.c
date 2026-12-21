@@ -192,6 +192,7 @@ gboolean wf_qga_read_guest_file(const char *domain, const char *guest_path,
                                 char **out_data, gsize *out_len, char **error) {
     if (out_data) *out_data = NULL;
     if (out_len) *out_len = 0;
+    if (error) *error = NULL;
     char *qpath = wf_json_quote(guest_path);
     char *req = g_strdup_printf(
         "{\"execute\":\"guest-file-open\",\"arguments\":{\"path\":%s,\"mode\":\"r\"}}", qpath);
@@ -200,8 +201,10 @@ gboolean wf_qga_read_guest_file(const char *domain, const char *guest_path,
     WfJson *r = wf_qga_call(domain, req, &err);
     g_free(req);
     if (!r) {
+        /* Transfer the detailed error to the caller (or free it locally). Never assign and
+         * then free the same pointer: callers will g_free(*error). */
         if (error) *error = err ? err : g_strdup("guest-file-open failed");
-        g_free(err);
+        else g_free(err);
         return FALSE;
     }
     gint64 handle = (r->type == WF_JSON_NUMBER) ? (gint64)r->u.num : wf_json_get_int(r, "handle", -1);
@@ -222,7 +225,7 @@ gboolean wf_qga_read_guest_file(const char *domain, const char *guest_path,
         g_free(rreq);
         if (!rd) {
             if (error) *error = rerr ? rerr : g_strdup("guest-file-read failed");
-            g_free(rerr);
+            else g_free(rerr);
             break;
         }
         const char *b64 = wf_json_get_string(rd, "buf-b64", NULL);

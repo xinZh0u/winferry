@@ -121,16 +121,40 @@ if command -v getenforce >/dev/null 2>&1 && [[ "$(getenforce 2>/dev/null || true
     warn "  (see vgpu3d docs: allow svirt_t self:process setpgid, and allow render node access)"
 elif [[ -d /etc/apparmor.d ]]; then
     BASE=$(basename "$RENDERNODE")
-    if [[ -r $AA_LOCAL ]] && grep -q "$BASE" "$AA_LOCAL"; then
-        ok "AppArmor local include already allows /dev/dri/$BASE"
+    AA_RULES=(
+        "/dev/dri/renderD* rw,"
+        "/usr/libexec/virgl_render_server ix,"
+        "/sys/devices/ r,"
+        "/sys/devices/** r,"
+        "/sys/class/drm/ r,"
+        "/sys/class/drm/** r,"
+        "/usr/share/libdrm/** r,"
+        "/etc/vulkan/ r,"
+        "/etc/vulkan/** r,"
+        "/usr/share/vulkan/ r,"
+        "/usr/share/vulkan/** r,"
+        "/var/lib/libvirt/qemu/domain-*/** rwk,"
+    )
+    if [[ -r $AA_LOCAL ]] && grep -q "$BASE" "$AA_LOCAL" \
+       && grep -Fqx "/usr/libexec/virgl_render_server ix," "$AA_LOCAL" \
+       && grep -Fqx "/usr/share/libdrm/** r," "$AA_LOCAL" \
+       && grep -Fqx "/sys/devices/** r," "$AA_LOCAL" \
+       && grep -Fqx "/etc/vulkan/ r," "$AA_LOCAL" \
+       && grep -Fqx "/var/lib/libvirt/qemu/domain-*/** rwk," "$AA_LOCAL"; then
+        ok "AppArmor local include already allows $RENDERNODE, virgl_render_server, libdrm/Vulkan and domain cache"
     else
-        todo "AppArmor local include does not allow /dev/dri/$BASE for libvirt QEMU"
+        todo "AppArmor local include needs render node, virgl_render_server exec and domain cache rules"
         if [[ $CHECK -eq 0 ]]; then
             mkdir -p "$(dirname "$AA_LOCAL")"
             touch "$AA_LOCAL"
-            printf '\n# WinFerry GPU virtualization (virtio-gpu Venus / egl-headless)\n/dev/dri/renderD* rw,\n' >> "$AA_LOCAL"
+            if ! grep -q "WinFerry GPU virtualization" "$AA_LOCAL"; then
+                printf '\n# WinFerry GPU virtualization (virtio-gpu Venus / egl-headless)\n' >> "$AA_LOCAL"
+            fi
+            for rule in "${AA_RULES[@]}"; do
+                grep -Fqx -- "$rule" "$AA_LOCAL" || printf '%s\n' "$rule" >> "$AA_LOCAL"
+            done
             if command -v systemctl >/dev/null 2>&1; then systemctl reload apparmor >/dev/null 2>&1 || true; fi
-            ok "added /dev/dri/renderD* rw, to $AA_LOCAL and reloaded AppArmor"
+            ok "updated $AA_LOCAL (render node, virgl_render_server, DRM sysfs, mesa shader cache) and reloaded AppArmor"
         fi
     fi
 else

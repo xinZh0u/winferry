@@ -134,7 +134,8 @@ static gboolean connect_agent(App *app) {
             char *repo = app->settings.repo_dir ? app->settings.repo_dir : "/home/gzx/Project/winferry";
             char *script = g_build_filename(repo, "scripts", "restart-guest-agent.sh", NULL);
             if (g_file_test(script, G_FILE_TEST_EXISTS)) {
-                const char *argv[] = { "/bin/bash", script, NULL };
+                const char *argv[] = { "/bin/bash", script,
+                                       app->settings.domain ? app->settings.domain : "win10-phys", NULL };
                 WfCmdResult r = wf_run_command(argv, 10000);
                 wf_cmd_result_clear(&r);
             }
