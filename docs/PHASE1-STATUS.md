@@ -1,19 +1,20 @@
 # WinFerry Phase 1 进度（窗口透传）
 
-- 日期：2026-12-19（2026-12-20 更新：宿主中文输入法接入；候选窗跟随 Windows 文本光标；透传窗口缩放回写 guest 并重建采集池）
-- 状态：**端到端垂直切片已跑通**（Windows WGC → AWE 共享内存 → helper memfd → GTK4 独立窗口；Linux 输入环 → SendInput 中文注入；宿主 IBus/libpinyin 组词、候选与 commit 已接入，候选窗锚定真实输入光标）
+- 日期：2026-12-19（2026-12-20 更新：宿主中文输入法接入；候选窗跟随 Windows 文本光标；透传窗口缩放回写 guest 并重建采集池；采集帧率/延迟与缩放流畅度优化；可选无边框窗口 + Windows 标题栏）
+- 状态：**端到端垂直切片已跑通**（Windows WGC → AWE 共享内存 → helper memfd → GTK4 独立窗口；Linux 输入环 → SendInput 中文注入；宿主 IBus/libpinyin 组词、候选与 commit 已接入，候选窗锚定真实输入光标；客户端显示帧率已追平当前 QXL 源约 30fps）
 
 ## 已实现并验证
 
 1. **协议 v1**：`protocol/winferry_protocol.h` + `host/winferry/protocol.py`
    - 64 MiB AWE 缓冲区布局：Control(4K) / Event ring(256×320B) / Cmd ring(256×64B) / Input ring(1024×48B) / Frame desc ring(256×128B) / Data ring(48 MiB)
    - `WfEvent`（仍 320B）：窗口/client 矩形、标题/类名，以及 `caret_{x,y,w,h}`（Windows 文本光标在客户区内的矩形，w/h≤0 表示不可用）
+   - `WfFrameDesc`（仍 128B）：纹理 `width/height`、WGC 可见帧 `content_w/content_h`（去掉不可见 DWM 边距，含 Windows 标题栏/边框）、窗口/client 矩形与时间戳
    - 控制块：heartbeat、agent_pid、各环 head/tail（64B 对齐）
    - PFN 表文件：`D:\winferry\run\shm.txt`（magic=WFBUF001，16384 行 `idx pfn`）
 2. **Windows 代理**：`agent-win/src/winferry_agent.cpp` → `D:\winferry\bin\winferry-agent.exe`
    - AWE 锁页 64 MiB（SeLockMemoryPrivilege）、写 PFN 表、心跳
    - 窗口跟踪线程（EnumWindows + DWM cloaked 过滤；排除控制台/UWP/托盘/菜单等；事件 ADD/UPDATE/REMOVE）；同时用 `GetGUIThreadInfo(hwndCaret).rcCaret` 读取文本光标并随事件发送，光标变化也触发 `WINDOW_UPDATE`
-   - WGC 采集线程：每窗口独立 D3D11 + FreeThreaded FramePool + staging copy；变化检测 + 50ms 间隔节流（≤20 fps）；全帧 BGRA 写入 48 MiB 数据环
+   - WGC 采集线程：每窗口独立 D3D11 + FreeThreaded FramePool（4 buffers）+ staging copy；变化检测后在映射内存中直接比较，仅变化帧拷贝；取消 50ms 节流与每帧固定 Sleep，所有变化帧写入 48 MiB 数据环并每 5s 输出 `seen/changed/sent_fps` 统计；Windows 11 24H2+ 可用 `IGraphicsCaptureSession5.MinUpdateInterval=1ms`（Win10 19045 返回 E_NOINTERFACE，已兼容降级）
    - 输入线程：H2G 输入环 → `SendInput`（Unicode TEXT、虚拟键、鼠标移动/按键/滚轮、FOCUS 强制前台）
    - 命令线程：CAPTURE_START/STOP、WINDOW_CLOSE/MINIMIZE/FOCUS、HELLO 窗口快照重发
    - 重连支持：HELLO 重发当前窗口列表；对已运行采集线程设置 force 标志重发当前帧
@@ -21,11 +22,12 @@
 3. **Linux 客户端**：`host/winferry/phase1_demo.py`
    - `winferry.shm_helper_client` 向 root helper 请求 QEMU memfd（真机 12 GiB）
    - 读 PFN 表 → `GuestMemory` 按页翻译读写共享缓冲
-   - 轮询事件/帧/数据环；每个窗口创建独立 GTK4 Wayland 窗口（原生标题栏 + 裁剪客户区）
+   - 轮询事件/帧/数据环（4ms）；每个窗口创建独立 GTK4 Wayland 窗口（默认原生标题栏 + 裁剪客户区；可选 `--windows-titlebar` 无边框窗口 + 显示完整 Windows 窗口）；每轮只解码每个窗口最新帧，过期中间帧直接释放，避免排队延迟
+   - `GLib.Bytes.new()` 只传不可变 `bytes`（PyGObject 对 bytearray/memoryview 逐元素转换约 115ms/2.6MB，对 bytes 约 1ms）；STATUS 每 2s 输出显示 fps、丢弃中间帧数
    - 键鼠/滚轮输入写入输入环；Ctrl/Alt 组合键、特殊键映射；可打印字符以 Unicode TEXT 发送
    - 调试参数：`--match <substr>` 只转发匹配标题/类名的窗口；`--test-text "<文本>"` 1.8s 后向每个窗口发送测试文本；`--test-ime` 1.8s 后向 IMContext 注入 `nihao<space>` 键码（固定 keycode 调试用）
    - 宿主输入法：每窗口 `Gtk.IMMulticontext`；`EventControllerKey` 先用 `filter_key` 喂给 IBus/fcitx，消费的键不再下发 Windows；`commit` 文本经输入环 `WF_INPUT_TEXT` 注入；`delete-surrounding` 映射退格；窗口焦点/光标位置同步给 IM（详见文末 2026-12-20 记录）
-   - 窗口缩放同步：初始按 CSD 开销校正窗口总尺寸，使 `Gtk.Picture` 内容区与 guest 客户区 1:1；用户缩放后把 `Picture` 尺寸经 `WF_CMD_WINDOW_SET_RECT` 回写 guest（`SetWindowPos`），并重建 WGC FramePool；详情见文末 2026-12-20 缩放修复记录
+   - 窗口缩放同步：初始按 CSD 开销校正窗口总尺寸，使 `Gtk.Picture` 内容区与 guest 客户区 1:1；拖动中每个 compositor configure 直接由 `default-width/height - CSD 开销` 得到目标客户区并回写 guest（6ms 下限，上限约 166Hz，必要时由每次 configure 覆盖为最新尺寸）；裁剪优先使用帧描述符自带客户区；详情见文末记录
 
 ## 实测结果（2026-12-19）
 
@@ -69,8 +71,8 @@ IBUS_ADDRESS="$(ibus address)" xvfb-run -a -s "-screen 0 1600x1000x24" \
 - UWP 窗口（ApplicationFrameWindow / CoreWindow）Capture 仍失败（E_INVALIDARG），待兼容处理。
 - 当前 `winferry-agent` 为单文件开发版、`phase1_demo.py` 为单进程原型；下一步按 v0.4 拆分 daemon + D-Bus + GTK client + 安装脚本。
 - 仅支持 SATA 路径的物理 C:（沿用现有 VM），不涉及 USB/音频/文件系统透传（后续路线）。
-- 当前最小帧模式为整帧 BGRA，采集线程仍有 `now - last_sent >= 50ms`（≤20fps）节流；瓦片差分、帧率提升和 144Hz 采集链路优化留待后续。
-- Windows 桌面刷新率当前仍受 QXL 驱动限制（约 60–75Hz）；宿主为 1920x1080@144Hz，144Hz 方案见文末调研记录，尚未落地。
+- 当前最小帧模式为整帧 BGRA 拷贝；已去掉 20fps 节流与客户端慢拷贝，客户端显示帧率追平当前 Windows/QXL 源（约 30fps）。进一步优化可做瓦片/局部刷新与零拷贝；更高帧率受刷新率路线限制（暂缓）。
+- Windows 桌面刷新率当前仍受 QXL 驱动限制（约 60–75Hz），且实测当前 Win10 19045/QXL 上 WGC/DDA 实际交付约 30fps（DWM 标称 64Hz）；宿主为 1920x1080@144Hz，144Hz 方案见文末调研记录，尚未落地。
 
 ## 下一步（建议顺序）
 
@@ -228,4 +230,155 @@ xvfb-run -a -s "-screen 0 1600x1000x24" \
 - 可行路线（需决策/额外工作）：
   - 安装签名的 Indirect Display Driver（如 Parsec VDD 0.45，内置 1920x1080@144 模式；或 Virtual-Display-Driver），将其虚拟显示器设为主屏并让 DWM 在 144Hz 合成；属于第三方内核显示驱动，且为软件合成/呈现，需要用户确认后再安装测试。
   - 或 GPU 直通/SR-IOV 给 Windows 提供真实 144Hz 显示适配器（改动大，需要硬件支持）。
-- 额外注意：当前代理采集线程仍有 `now - last_sent >= 50ms`（≤20fps）节流，且为整帧 BGRA 拷贝；即使 Windows 桌面达到 144Hz，WinFerry 窗口要真正流畅到高刷新率还需去掉/调整该节流并优化采集/传输路径。
+- 额外注意（已部分处理）：代理的 20fps 节流与客户端慢拷贝已移除（详见下一节）；后续 Windows 桌面达到 144Hz 时仍需确认 WGC `MinUpdateInterval`（Win11 24H2+ 支持，Win10 不支持）并继续优化整帧 BGRA 传输带宽。
+
+## 2026-12-20 优化：采集帧率/延迟与缩放流畅度
+
+### 基线测量与根因
+
+- 1000x650 动画窗口，Windows 动画绘制 62.6fps；代理 WGC 交付约 29–31fps。
+- 优化前 Linux 客户端仅显示 **9fps**，每 2s 丢弃约 40 个中间帧，单核 CPU 约 **90–97%**，RSS 约 600MB。
+- `cProfile`：`on_frame` 约 103ms/帧，其中 `crop+GLib.Bytes` 占约 104ms。微基准定位到 **PyGObject `GLib.Bytes.new(bytearray/memoryview)` 对 2.6MB 数据耗时 ~115ms**（逐元素转换），而传 `bytes` 仅 ~1.1ms，`Gdk.MemoryTexture.new` ~1–1.5ms。
+- 代理侧仍有 `now - last_sent >= 50ms`（≤20fps）、每帧固定 `Sleep(4)`、未变化帧也先拷入 `cur`、`prev = cur` 又整帧拷贝等开销。
+- 缩放拖动时旧实现的 45ms 定时器不与拖动节奏匹配，加上当时客户端仅约 9fps，拖动期间每次 `SetWindowPos` + `FramePool.Recreate` 都显得卡顿；随后临时改成 85ms 去抖，虽平滑但拖动过程中内容不再实时更新（用户反馈的问题）。
+
+### 改动
+
+- **Windows 代理 `winferry_agent.cpp`**
+  - `kMinFrameIntervalMs = 0`：取消 50ms 节流；仅在 `TryGetNextFrame` 无帧时 `Sleep(1)`，有帧不 Sleep。
+  - 映射 staging 后直接在 mapped 内存中 `memcmp` 比较上一帧；未变化帧不拷贝；变化帧只做 mapped→cur 一次拷贝，再用 `prev.swap(cur)` 避免 `prev = cur` 的整帧拷贝；`RowPitch == width*4` 时单次 memcpy。
+  - FramePool buffer 数从 2 调到 4（2→4 实测 D3D 窗口采集 18.5→29fps；4→8 无进一步收益）。
+  - 尝试 `IGraphicsCaptureSession5::put_MinUpdateInterval(1ms)` 规避 Win10/11 WGC 默认间隔丢帧：当前 Win10 19045 返回 `E_NOINTERFACE`，日志记录后正常降级；Win11 24H2+ 可用。
+  - 每 5s 日志输出 `seen_fps/changed_fps/sent_fps/sent/dropped`，便于定位瓶颈。
+- **Linux 客户端 `phase1_demo.py`**
+  - 帧批次先解析最多一整环描述符，计算每个窗口最新帧；只读取/解码最新帧，旧帧只推进 `frame_tail/data_tail` 释放，不拷贝、不建纹理（延迟有界）。
+  - `GLib.Bytes` 改传 `bytes`；全宽无裁剪用切片 bytes，需裁剪时 `bytes(out)` 再包装；`Gdk.MemoryTexture.new` 保持不变。
+  - poll 周期 8ms→4ms；STATUS 每 2s 输出每窗口 `fps`、累计帧数和丢弃的中间帧数。
+  - 缩放改为**逐 configure 实时回写**（先去抖，再移除 33ms 限频）：`notify::default-width/height` 触发后不等待 GTK 分配新 Picture，而是直接用最新 `default-size - 已测 CSD 开销` 计算目标客户区；`WINDOW_RESIZE_MIN_INTERVAL=6ms`（上限约 166Hz，足以覆盖 144Hz 拖动）；若拖动期间有更新 configure，下一次回调发送最新尺寸覆盖，不会积压旧尺寸。停止后一个回调周期内（约 2–8ms + 余量）发送最终尺寸。
+  - `on_frame` 裁剪优先使用帧描述符 `d['client']`（采集时坐标）；watcher 的 `WINDOW_UPDATE` 有 120ms 轮询延迟，这样拖动中的新尺寸帧不会短暂按旧客户区裁剪。初始 fit 和 guest 主动缩放回写逻辑保留。
+- **测试辅助（未提交，已清理）**：Windows WinForms/D3D11 动画窗口、DWM/DDA/前台窗口诊断工具。
+
+### 优化后实测（Win10 19045 + QXL，宿主原生 Wayland）
+
+- 同一动画窗口（WinForms paint 62.6fps；D3D11 Present 35–52fps）：
+  - 代理：`seen_fps=29–31`、`changed_fps=29–31`、`sent_fps=29–31`、`dropped=0`。
+  - 客户端：`fps=29.5–31.0`、`skipped=0`（稳态），单核 CPU 从 ~90–97% 降到 ~15–21%，RSS 稳定在 ~636MB（20s 内不再增长）。
+  - 对比：显示 9fps → 约 30fps，提升约 3.3 倍，且不再积压过期帧。
+- **帧率上限归因**：DWM 名义报 64Hz，但同一前台动画窗口下实测 DDA（`IDXGIOutputDuplication`）也仅约 29.8fps（60 帧/2016ms），WGC 约 29–31fps；因此当前 Win10/QXL 虚拟显示的实际桌面合成/交付约 30fps，客户端已追平源上限。要突破到 60/144fps 需要先解决刷新率/显示驱动路线（IDD 或 GPU 直通；当前暂缓）。
+- **缩放流畅度/实时性实测**：Xvfb 下高频拖动（80 步 `XResizeWindow`，每步 7ms，共 681–828ms）：
+  - GTK 在该 X11 测试中实际合并为 42 次 `default-width` configure 通知；客户端发出 41 次 `resize request`（约 60Hz，**每个 configure 均有响应**；请求间隔 6–25ms），代理连续 `window set rect` + `pool recreate` + 新尺寸 `texture`；
+  - 最终 `resize ok: guest client now 1100x750`，无 `resize mismatch`；
+  - 吞吐上限由 `WINDOW_RESIZE_MIN_INTERVAL=6ms`（约 166Hz）决定；33ms 版本同场景只有约 21 次请求（30Hz），已被反馈为更新频率不足并替换；
+  - 对比更早的 85ms 去抖版本：拖动期间不更新、停止后才跳变，已弃用。
+
+### 复现/验证命令
+
+```bash
+# 静态 Notepad + 缩放/输入法回归
+IBUS_ADDRESS="$(ibus address)" xvfb-run -a -s "-screen 0 1600x1000x24" \
+  env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GTK_IM_MODULE=ibus \
+  /usr/bin/python3 host/tests/im_e2e_xtest.py
+
+# 查看实际显示 fps / 丢弃中间帧数
+./run_demo.sh --match Notepad   # 日志中的 STATUS ... fps=.. skipped=..
+```
+
+- 注意：`IGraphicsCaptureSession5` 在 Win10 19045 不可用；本机未改写 Windows 刷新率，暂按用户选择保留 QXL。
+
+## 2026-12-20 新增：可选无边框窗口 + Windows 标题栏
+
+- 需求：保留原来的 Linux 原生标题栏模式（默认），另加可选模式直接显示 Windows 标题栏且 Linux 窗口无边框。
+- 协议：
+  - `WfFrameDesc` 增加 `content_w/content_h`（WGC `ContentSize` 可见帧尺寸，仍 128B，原 reserved+pad 重排），Python `FRAME_FMT` 同步为 `<IIQIIIIIII8iQ44s`；代理 `frame_push` 从 `frame->get_ContentSize()` 取可见帧尺寸。
+- Windows 代理：`winferry_agent.cpp` 的 `frame_push`/采集帧描述符携带可见帧尺寸；重新编译并部署（含此前的实时缩放/采集优化与 1ms 命令轮询）。
+- Linux 客户端 `phase1_demo.py`：
+  - 新增 CLI `--windows-titlebar`（默认关闭，原 Linux 原生标题栏与客户区裁剪模式保持不变）。
+  - 开启时窗口 `set_decorated(False)`，初始尺寸和 1:1 内容区按可见完整帧 `content_w x content_h` 计算；拖拽缩放仍通过 `WF_CMD_WINDOW_SET_RECT` 回写，映射关系为 `目标客户区 = Picture 尺寸 - (content - client)`，再换算 guest outer。
+  - 帧显示与裁剪：开启时显示完整可见帧 `(0,0,content_w,content_h)`（包含 Windows 标题栏、菜单、边框），去掉纹理右侧/底部不可见 DWM 填充；默认模式仍裁剪到 `(cx,cy,cw,ch)` 客户区。
+  - 鼠标/输入法坐标：开启时 `picture -> WGC 帧坐标 -> client 坐标`（可负值，例如标题栏 y = 帧坐标 - cy），点击/移动/标题栏按钮均转发到 guest；IME 候选锚点从客户区坐标反向映射到完整窗口，`on_click` 会先补发对应位置的 mouse move 再按键。
+  - 窗口标题/任务栏标题仍使用 guest 标题；“关闭”等 Windows 标题栏按钮由转发到 Windows 的点击触发 guest 关闭，随后 `WINDOW_REMOVE` 关闭本地窗口。
+- 验证：
+  - Xvfb 无边框模式：`xwininfo` 顶层窗口为 `997x799+0+0`（与 `content_w/content_h` 一致，无 Linux 标题栏）；截图 `/tmp/wtb_shot.png` 可见完整 Windows 记事本标题栏、菜单栏、正文与状态栏，无 Linux 装饰。
+  - 无边框模式缩放：`XResizeWindow(800,600)` → 客户端 `resize request picture 800x600 -> guest client 798x548 outer (213,98) 814x607` → `guest client 995x747 -> 798x548`、`resize ok`，最终完整帧仍与 Picture 1:1。
+  - 默认模式回归：仍按 guest client 尺寸显示和回写，日志无错误。
+- 无边框模式的宿主窗口交互（后续补充）：
+  - 四边/四角 6px 为宿主 resize 热区：左键按下调用 `Gdk.Toplevel.begin_resize(NORTH/SOUTH/EAST/WEST/...)`，由 GNOME Wayland compositor 交互缩放 Linux 窗口；窗口 configure 继续触发实时 guest resize 回写（6ms 限频）。
+  - 悬停反馈：`EventControllerMotion` 的 `enter/motion/leave` 复用同一 `edge_at()` 判定，通过 `Gtk.Widget.set_cursor_from_name()` 设置 `ew-resize`（左右）、`ns-resize`（上下）、`nwse-resize`（左上/右下）、`nesw-resize`（右上/左下）；进入内部或离开窗口恢复默认光标；仅 `--windows-titlebar` 模式启用。`WF_CURSOR_DEBUG=1` 可打印 cursor 变化用于验证。
+  - Windows 标题栏顶部可拖动区域（高度约 32px×DPI，右侧 138px×DPI 的三个 caption buttons 除外）左键单按下调用 `Gdk.Toplevel.begin_move(device, 1, x, y, timestamp)`，直接移动 Linux 窗口；不再把标题栏拖拽转发给 guest 导致只移动不可见的 guest 窗口。
+  - 右侧 Windows 最小化/最大化/关闭按钮、菜单栏及客户区点击仍转发给 guest Windows；右击标题栏等非左键也转发。
+  - 交互开始时置 `host_dragging` 标志并跳过 guest mouse move；`released` 或 5s 超时清除。
+  - 验证：Xvfb 下注入标题栏左键拖动 → 日志 `host begin_move ...`；注入右下角按下 → `host begin_resize ... edge=south-east`；均无异常。GNOME Wayland 上由 compositor 执行实际移动/缩放。
+
+## 2026-12-20 修复：无边框模式缩放反馈环路（窗口跳动/黑条/内容错位）
+
+- 录屏现象：在 `--windows-titlebar` 模式用边缘拖拽缩放时，宿主窗口尺寸在多个值之间跳动，画面出现大片黑色未重绘区域、旧内容/错误裁剪和瞬间缩放回退。
+- 根因：宿主交互缩放期间（`host_dragging=True`）仍有多条路径执行“按 guest 旧尺寸 fit 回 Linux 窗口”：
+  1. `handle_event(WINDOW_UPDATE)` 在 `req_client is None` 时自动 `fit_linux_window_to_guest`；
+  2. `on_frame` 在完整帧尺寸变化时执行 fit；
+  3. 350ms `resize_settle_cb` 在 guest 尚在消化队列中的 `SetWindowPos` 时判定 mismatch 并 fit。
+  guest 回写与 Linux 窗口 fit 互相驱动形成反馈环（`window fit → configure → SetWindowPos → WINDOW_UPDATE → window fit ...`），日志出现大量
+  `resize mismatch requested (281,259), guest now 976x795` 等错位，主循环被刷屏/重绘阻塞，GTK 来不及提交新 buffer，录屏中表现为黑条和乱跳。
+- 修复（`host/winferry/phase1_demo.py`）：
+  - `fit_linux_window_to_guest()` 在 `st.host_dragging` 时直接返回，绝不与 compositor 拖拽抢窗口尺寸。
+  - `handle_event(WINDOW_UPDATE)` 与 `on_frame` 的自动 fit 条件全部增加 `not host_dragging`；guest 在拖动中回传中间尺寸时不再 fit。
+  - `resize_settle_cb` 在 `host_dragging` 时 200ms 后重查；拖动期间收到未匹配的 guest `WINDOW_UPDATE` 时重置 350ms settle 计时，等 guest 队列收敛后再判断是否被最小尺寸钳制。
+  - 交互结束检测：除 `GestureClick.released` 外，每个 resize configure 都把 `drag_timeout` 重置为 600ms idle；停止拖动 600ms 后调用 `clear_host_drag`，再触发最终尺寸 sync 并检查 clamp。
+  - 拖动期间 `apply_im_anchor('resize'/'frame')` 不再逐帧刷日志（`WF_CURSOR_DEBUG=1` 可开）。
+- 验证：Xvfb 下模拟宿主交互 resize（按住右下角 `begin_resize`，按钮保持按下，直接 XResizeWindow 40 步缩小）：
+  - `host begin_resize` → 22 次 `resize request`，12 次 `resize ok`，期间 **`window fit = 0`、`resize mismatch = 0`**；
+  - 拖动停止后正常结束并完成最终尺寸同步；不再出现窗口回跳或反馈环。
+- 说明：Xvfb 无窗口管理器，`begin_resize` 不执行实际 compositor 拖拽，因此只用于验证交互标志与同步逻辑；GNOME Wayland 下由 compositor 实际驱动宿主窗口尺寸。
+
+## 2026-12-20 修复：无边框模式标题栏按钮/最小化同步/坐标缩放
+
+- 现象：`--windows-titlebar` 下拖动标题栏可以移动宿主窗口，但点击 Windows 标题栏的最小化/最大化/关闭按钮无可见反应。
+- 根因 1（坐标映射缩放错误）：完整窗口模式下 Picture 显示的是 WGC 可见裁剪 `(0,0,content_w,content_h)`，但鼠标/标题栏/输入法坐标换算错用了包含右侧/底部不可见 DWM 填充的完整纹理尺寸 `frame_w/frame_h`（例如可见 641 宽、纹理 655 宽），导致点击位置向右/向下偏移（最多约 14px），标题栏按钮区域较窄时会点偏或点到窗口外。
+  - 修复：`window_to_guest_mouse()`、`try_host_drag_or_resize()` 标题栏判定、`apply_im_anchor()` 全部改用 `content_w/content_h` 做 Picture→WGC 帧坐标映射；`frame_cx/frame_cy` 只作为帧内 client 偏移。
+- 根因 2（Windows 最小化后宿主无反应）：点击最小化按钮确实把 guest 窗口最小化了，但宿主 GTK 窗口没有联动，停留在旧画面，看起来像按钮没反应。
+  - 修复：`handle_event(WINDOW_UPDATE)` 在 `--windows-titlebar` 模式下检测 `WF_EVTF_MINIMIZED` 从无到有，调用 `st.window.minimize()` 同步最小化 Linux 窗口；宿主窗口从任务栏恢复时 `EventControllerFocus.enter` 发送 `WF_INPUT_FOCUS`，代理 `force_foreground` 的 `ShowWindow(SW_RESTORE)` 恢复 guest 窗口。
+  - 最大化/还原按钮仍转发给 guest：guest 最大化后 `WINDOW_UPDATE/frame` 触发宿主 fit 到完整 guest 帧尺寸。
+- 验证与诊断结论：
+  - 原 Notepad 因未保存内容弹出了 `#32770` 保存确认对话框（空标题，当前代理尚未转发），该模态框会禁用 Notepad 主窗口，导致后续按钮点击全部无效；诊断中已通过窗口子控件定位并关闭该对话框。
+  - 用同一套 SendInput 鼠标点击验证：对 Notepad 实际标题栏按钮区域（WM_NCHITTEST=HTMAXBUTTON）点击后 `IsZoomed` 0→1；通过 WinFerry 无边框客户端点击后日志出现 `guest client ... -> 1920x997`，确认最大化按钮链路生效。
+  - 注意：未保存文档时点击关闭按钮会弹出 Windows 保存确认对话框；在实现 `#32770` 模态/对话窗口转发前，该框不会出现在 WinFerry 中，可能再次让主窗口看起来无反应。后续应把与已转发窗口同 PID 的空标题对话框纳入转发（transient-for/模态）。
+
+## 2026-12-20 修复：下拉/右键菜单与 `#32770` 对话框转发
+
+- 现象：`--windows-titlebar` 下点击记事本“帮助(H)”/“文件(F)”等菜单按钮后，菜单项不显示；右键菜单、子菜单同样不可见；点击主窗口关闭按钮时弹出的“是否保存更改”确认框也不可见，guest 主窗口被模态禁用后看起来像所有按钮失效。
+- 根因：
+  1. Win32 弹出菜单是独立顶层窗口 `#32768`，代理 `excluded_class()` 显式排除了它，且主窗口的 WGC 帧不含独立的 DWM 弹出窗口。
+  2. WGC `CreateForWindow` 对 `#32768` 及部分 owned 对话框返回 `E_INVALIDARG (0x80070057)`，不能直接走原有 WGC 采集路径。
+  3. 模态对话框类为 `#32770`，空标题保存确认框被 `get_window_info()` 的 `GetWindowTextLengthW <= 0` 过滤；即使有标题，`--match Notepad` 只匹配主窗口标题/类名也会把对话框过滤掉；z-order 快照里对话框的 `WINDOW_ADD` 还可能先于 owner 主窗口到达，导致客户端找不到父窗口。
+- Windows 代理 `agent-win/src/winferry_agent.cpp`：
+  - 放开 `#32768` 与 `#32770`：允许无标题、`WS_EX_TOOLWINDOW`；菜单弹出窗口使用较小最小尺寸阈值（20x12 外框 / 10x10 客户区），普通窗口阈值不变。
+  - 新增 GDI 回退采集 `capture_gdi_fallback()`：当 WGC `CreateForWindow` 失败时，按 DWM 可见外框建立 DIB section，`BitBlt(SRCCOPY|CAPTUREBLT)` 抓取屏幕可见区域，强制 alpha 不透明、逐帧比对变化并经同一个 AWE/共享内存环输出 BGRA 帧（`content_w/h`、client 偏移等描述符保持与 WGC 一致）；`start_capture()` 处理关闭中旧 HWND 任务未及时清理时复用窗口的重入竞争（旧 task 已 stop 则替换表项新建采集线程）。
+- Linux 客户端 `host/winferry/phase1_demo.py`：
+  - 弹出菜单（`cls == '#32768'`）不创建主窗口，而是作为 owner 的 `Gtk.Popover` 显示：`has_arrow=False`、`autohide=False`、透明无边框 CSS；通过 `set_pointing_to()` 精确锚定到菜单客户区 top-left，**菜单/子菜单可延伸到 owner 窗口外而不被裁剪**，支持同一 owner 同时显示父菜单和子菜单。
+  - 菜单内容由 `Gtk.Picture` 显示，直接在菜单 Picture 上安装 motion/click/scroll 控制器，将局部坐标按 `popup_client - owner_client` 换算成 owner HWND 客户区坐标，再通过共享输入环注入 guest；菜单靠 Windows 自身的鼠标捕获处理点击外部关闭、悬停高亮和动作触发。
+  - 对话框（`cls == '#32770'`）按同 PID 主窗口作为 owner 创建 `Gtk.ApplicationWindow`，设置 `set_transient_for(owner.window)`；`--match` 不匹配对话框标题时只要存在同 PID owner 仍显示；对话框 `WINDOW_ADD` 先于 owner 时暂存 `pending_dialogs` 并重试（owner 到达时立即认领，最多 3s）。
+  - owner 关闭或 `WINDOW_REMOVE` 时调用 `remove_popups_for_owner()` 清理其 Popover，避免残留。
+- 验证（Xvfb + 真实 XTest 鼠标事件，最终代理 `C:\Windows\Temp\winferry-agent.exe` PID 7556）：
+  - 无边框模式：点击“帮助(H)”→ 日志 `popup add ... class=#32768`、`popup frame ... tex=166x79 at host=(219,53)`，截图菜单项完整显示；悬停“关于记事本(A)”产生 `popup motion`，点击产生 `popup click ... -> owner coords (259,60)`，随后菜单移除并出现 `window add ... class=#32770 title='关于“记事本”' ... dialog-parent=...`，截图显示完整“关于记事本”对话框。
+  - 默认模式右键菜单：右侧 233x305 上下文菜单显示；悬停“插入 Unicode 控制字符(I)”打开 335x380 子菜单，位置 `host=(531,451)`，超出 706x525 主窗口的右侧/底部仍完整显示；继续移动到子项时 Windows 高亮 LRE（`popup motion` 转发），不再被 owner 窗口裁剪。
+  - `#32770` 顺序与按钮：已打开的对话框在 owner 之前出现在 HELLO 快照时，日志先 `dialog ... waiting for owner window`，owner 到达后立即 `window add ... dialog-parent=...`；点击对话框“确定”（host 482,492）后对话框移除、焦点回到 owner、caret 恢复。
+  - 保存确认框：`--test-text abc` 写入文本后点击记事本标题栏关闭按钮（host 684,16）→ `window add ... class=#32770 title='记事本' client=350x104 outer=366x143 dialog-parent=...`，截图显示“你想将更改保存到 无标题 吗？”及保存/不保存/取消按钮；点击“不保存(N)”（host 216,112）后日志 `window removed` 同时移除主窗口与对话框，guest Notepad 进程退出。
+  - 回归：默认模式右键菜单、无边框标题栏点击、弹出菜单点击/悬停均正常；`#32768`/owned `#32770` 的 GDI 回退日志为 `WGC CreateForWindow hr=0x80070057; using GDI fallback`，主窗口仍走 WGC。
+- 说明/仍有限制：
+  - 之前“空标题 `#32770` 尚未转发、保存确认框不可见”的记录已由本节修复取代。
+  - `tooltips_class32` 仍排除；自定义非 `#32768/#32770` 弹出窗口未单独适配。
+  - GDI 回退抓取屏幕可见区域，若菜单/对话框区域被其他 guest 窗口遮挡会包含遮挡内容；透明菜单阴影边距被裁掉，只显示客户区内容。
+
+## 剪贴板文本互通（2026-12-21）
+
+- 共享内存控制块新增 `clip_seq` / `clip_len` / `clip_source`，并在 50 MiB 偏移处划出 1 MiB UTF-8 文本槽 `WF_CLIP_OFF`；协议头、`host/winferry/protocol.py` 与代理构建副本已同步。
+- Windows 代理新增剪贴板线程：轮询 `CF_UNICODETEXT`，变化时写入共享槽并递增序号；收到宿主写入（`source=2`）时写回 Windows 剪贴板，带回声抑制。
+- GTK4 客户端监听 `Gdk.Clipboard` 变化并轮询共享序号：Windows → Linux 调用 `Gdk.Clipboard.set()`，Linux → Windows 写入共享槽并递增序号，支持中文 UTF-8。
+- 已重新编译并部署代理（会话 1 运行），在 Xvfb 客户端上用隐藏计划任务验证双向中文文本复制粘贴通过；当前只桥接纯文本，图片/文件/HTML 等格式尚未处理。
+
+## 实时缩放架构修正（2026-12-21）
+
+- 恢复拖动过程中的实时窗口更新：宿主每次 configure 通过 `schedule_live_resize`（1 ms 合并）计算目标尺寸并调用 `maybe_send_resize`；Windows 侧始终保持**单在途请求 + 仅最新待发尺寸**，不会堆积 FIFO 队列，也不会在松手后回放旧尺寸。
+- 取消“拖动期间只拉伸、停止后才发一次请求”的延迟策略；拖动中按在途确认持续发送最新目标，Windows 帧随时替换纹理。松手后最多一次最终像素对齐（`attempts<=3`），宿主窗口本身绝不被 guest 帧反向 `set_default_size`。
+- 修复在途确认误判：只有 guest 几何与在途目标匹配（±2px）才清空在途槽，旧 watcher 事件不会提前释放槽位造成叠加请求。
+- 修复标题栏模式边框偏移抖动：`visible_frame_border()` 使用稳定的 watcher 事件 client 偏移，不再用 DRS 缩放过程中瞬态帧描述的 `content_w - client` 计算边框，消除停止后的尾随尺寸请求。
+- Xvfb 50 步快速拖动验证（`--windows-titlebar` 与 Linux 原生标题栏两种模式）：拖动期间产生 7 次连续实时 resize 请求并逐次确认，`window fit` 0 次，停止后无尾随请求，最终 Picture 像素与 guest client 精确 1:1（1120x820 对应 1118x768 + 2x52 边框）。

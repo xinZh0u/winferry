@@ -1,0 +1,454 @@
+/* GTK4 <-> Windows geometry synchronization.
+ *
+ * Key idea: the host toplevel follows the pointer/compositor immediately, while Windows is
+ * resized live with a single in-flight request and only the newest pending target. Guest
+ * frames never call gtk_window_set_default_size(), which removes the feedback loop that used
+ * to move the Linux window after a drag ended. After the last configure a short settle timer
+ * performs a bounded pixel-alignment pass (no host window movement). */
+#include "wf_client.h"
+#include <stdlib.h>
+
+static void remove_source(guint *id) {
+    if (*id) {
+        g_source_remove(*id);
+        *id = 0;
+    }
+}
+
+static gint64 now_us(void) { return g_get_monotonic_time(); }
+
+static int display_w(const WinState *st) {
+    return st->app->windows_titlebar ? st->content_w : st->cw;
+}
+static int display_h(const WinState *st) {
+    return st->app->windows_titlebar ? st->content_h : st->ch;
+}
+
+static void pic_size(const WinState *st, int *w, int *h) {
+    *w = gtk_widget_get_width(st->picture);
+    *h = gtk_widget_get_height(st->picture);
+}
+
+static void visible_frame_border(const WinState *st, int *bx, int *by) {
+    if (!st->app->windows_titlebar) { *bx = 0; *by = 0; return; }
+    /* Stable watcher geometry, not transient frame descriptors sampled during DWM resize. */
+    *bx = MAX(0, st->ev.cx) + 1;
+    *by = MAX(0, st->ev.cy) + 1;
+}
+
+static gboolean compute_guest_client_target(const WinState *st, int *out_w, int *out_h) {
+    int pw, ph, bx, by;
+    pic_size(st, &pw, &ph);
+    if (pw <= 0 || ph <= 0) return FALSE;
+    visible_frame_border(st, &bx, &by);
+    *out_w = MAX(1, pw - bx);
+    *out_h = MAX(1, ph - by);
+    return TRUE;
+}
+
+void wf_resize_cancel_timers(WinState *st) {
+    remove_source(&st->initial_timeout);
+    remove_source(&st->stall_timeout);
+    remove_source(&st->ack_timeout);
+    remove_source(&st->send_timeout);
+    remove_source(&st->live_timeout);
+    remove_source(&st->settle_timeout);
+    remove_source(&st->drag_timeout);
+    remove_source(&st->restore_timeout);
+    st->host_dragging = FALSE;
+    st->req_active = FALSE;
+    st->pending_active = FALSE;
+    st->resize_pending_initial = FALSE;
+}
+
+static gboolean stall_cb(gpointer data) {
+    WinState *st = data;
+    st->stall_timeout = 0;
+    if (!st->req_active) return G_SOURCE_REMOVE;
+    st->req_active = FALSE;
+    remove_source(&st->ack_timeout);
+    if (g_getenv("WF_RESIZE_DEBUG"))
+        wf_client_log("resize stall %#llx: req %dx%d guest %dx%d", (unsigned long long)st->wid,
+                      st->req_cw, st->req_ch, st->cw, st->ch);
+    wf_win_geometry_changed(st, "stall");
+    return G_SOURCE_REMOVE;
+}
+
+/* A request that only differs by 1-2 px may be rounded away by Windows so no geometry
+ * change/frame ever arrives to acknowledge it. Check shortly after sending and release the
+ * single in-flight slot if the guest is already within the ack tolerance. */
+static gboolean ack_check_cb(gpointer data) {
+    WinState *st = data;
+    st->ack_timeout = 0;
+    if (!st->req_active) return G_SOURCE_REMOVE;
+    if (ABS(st->cw - st->req_cw) <= 2 && ABS(st->ch - st->req_ch) <= 2) {
+        st->req_active = FALSE;
+        remove_source(&st->stall_timeout);
+        if (g_getenv("WF_RESIZE_DEBUG"))
+            wf_client_log("resize ok %#llx via ack-check: guest client now %dx%d",
+                          (unsigned long long)st->wid, st->cw, st->ch);
+        wf_win_geometry_changed(st, "ack-check");
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean align_guest_to_host(WinState *st);
+static void send_pending_if_possible(WinState *st);
+
+static gboolean send_throttle_cb(gpointer data) {
+    WinState *st = data;
+    st->send_timeout = 0;
+    send_pending_if_possible(st);
+    return G_SOURCE_REMOVE;
+}
+
+static void send_pending_if_possible(WinState *st) {
+    if (!st->initial_fit_done || st->guest_maximized || st->req_active) return;
+    if (!st->pending_active) return;
+    int want_w = st->pending_cw, want_h = st->pending_ch;
+    if (want_w == st->cw && want_h == st->ch) {
+        st->pending_active = FALSE;
+        return;
+    }
+    /* Pace host-driven SetWindowPos calls (~28 Hz): smooth enough to feel live, while
+     * avoiding a flood that can make heavy Windows apps (Keil/SOLIDWORKS) unresponsive. */
+    gint64 throttle_now = now_us();
+    gint64 since_last = throttle_now - st->last_resize_request_us;
+    const gint64 min_gap = 35 * 1000;
+    if (st->last_resize_request_us && since_last >= 0 && since_last < min_gap) {
+        if (!st->send_timeout)
+            st->send_timeout = g_timeout_add((guint)((min_gap - since_last + 999) / 1000),
+                                             send_throttle_cb, st);
+        return;
+    }
+    remove_source(&st->send_timeout);
+    st->pending_active = FALSE;
+    st->req_active = TRUE;
+    st->req_cw = want_w;
+    st->req_ch = want_h;
+    gint64 now = now_us();
+    st->last_resize_request_us = now;
+    st->last_host_interaction_us = now;
+
+    int d_ow = MAX(0, st->ev.ww - st->ev.cw);
+    int d_oh = MAX(0, st->ev.wh - st->ev.ch);
+    int outer_w = want_w + d_ow;
+    int outer_h = want_h + d_oh;
+    wf_app_command(st->app, WF_CMD_WINDOW_SET_RECT, st->wid,
+                   st->ev.wx, st->ev.wy, outer_w, outer_h);
+    char tsbuf[32];
+    g_snprintf(tsbuf, sizeof(tsbuf), "%.3f", (double)st->last_resize_request_us / 1e6);
+    wf_client_log("resize request %#llx: guest client %dx%d outer (%d,%d) %dx%d @%s",
+                  (unsigned long long)st->wid, want_w, want_h,
+                  st->ev.wx, st->ev.wy, outer_w, outer_h, tsbuf);
+    remove_source(&st->stall_timeout);
+    remove_source(&st->ack_timeout);
+    if (ABS(want_w - st->cw) <= 2 && ABS(want_h - st->ch) <= 2) {
+        st->ack_timeout = g_timeout_add(30, ack_check_cb, st);
+    } else {
+        st->stall_timeout = g_timeout_add(260, stall_cb, st);
+    }
+}
+
+static gboolean align_guest_to_host(WinState *st) {
+    if (!st->initial_fit_done || !st->host_align_active || st->host_dragging ||
+        st->guest_maximized || st->req_active || st->pending_active || st->settle_timeout ||
+        st->live_timeout)
+        return FALSE;
+    int pw, ph;
+    pic_size(st, &pw, &ph);
+    int gw = display_w(st), gh = display_h(st);
+    if (pw <= 0 || ph <= 0) return FALSE;
+    if (pw == gw && ph == gh) {
+        if (st->host_align_attempts > 0 && g_getenv("WF_RESIZE_DEBUG"))
+            wf_client_log("pixel align ok %#llx: %dx%d (attempts=%d)",
+                          (unsigned long long)st->wid, pw, ph, st->host_align_attempts);
+        st->host_align_active = FALSE;
+        st->host_align_attempts = 0;
+        gtk_picture_set_content_fit(GTK_PICTURE(st->picture), GTK_CONTENT_FIT_FILL);
+        return TRUE;
+    }
+    if (st->host_align_attempts >= 3) {
+        wf_client_log("pixel align stop %#llx: picture %dx%d guest %dx%d (attempts=%d)",
+                      (unsigned long long)st->wid, pw, ph, gw, gh, st->host_align_attempts);
+        st->host_align_active = FALSE;
+        st->host_align_attempts = 0;
+        if (ABS(pw - gw) > 2 || ABS(ph - gh) > 2)
+            gtk_picture_set_content_fit(GTK_PICTURE(st->picture), GTK_CONTENT_FIT_CONTAIN);
+        return TRUE;
+    }
+    if (g_getenv("WF_RESIZE_DEBUG"))
+        wf_client_log("pixel align %#llx: picture %dx%d guest %dx%d attempt=%d",
+                      (unsigned long long)st->wid, pw, ph, gw, gh, st->host_align_attempts + 1);
+    int bx, by;
+    visible_frame_border(st, &bx, &by);
+    st->host_align_attempts++;
+    st->pending_active = TRUE;
+    st->pending_cw = MAX(1, pw - bx);
+    st->pending_ch = MAX(1, ph - by);
+    send_pending_if_possible(st);
+    return TRUE;
+}
+
+static gboolean live_resize_cb(gpointer data) {
+    WinState *st = data;
+    st->live_timeout = 0;
+    if (!st->initial_fit_done || st->guest_maximized ||
+        !gtk_widget_get_mapped(GTK_WIDGET(st->window)))
+        return G_SOURCE_REMOVE;
+    int tw, th;
+    if (!compute_guest_client_target(st, &tw, &th)) return G_SOURCE_REMOVE;
+    st->pending_active = TRUE;
+    st->pending_cw = tw;
+    st->pending_ch = th;
+    send_pending_if_possible(st);
+    return G_SOURCE_REMOVE;
+}
+
+void wf_schedule_live_resize(WinState *st, guint delay_ms) {
+    if (!st || !st->initial_fit_done) return;
+    st->host_align_active = FALSE;
+    st->host_align_attempts = 0;
+    gtk_picture_set_content_fit(GTK_PICTURE(st->picture), GTK_CONTENT_FIT_FILL);
+    remove_source(&st->live_timeout);
+    st->live_timeout = g_timeout_add(delay_ms, live_resize_cb, st);
+}
+
+static gboolean final_resize_cb(gpointer data) {
+    WinState *st = data;
+    st->settle_timeout = 0;
+    if (!st->initial_fit_done || st->host_dragging || st->guest_maximized) return G_SOURCE_REMOVE;
+    if (!gtk_widget_get_mapped(GTK_WIDGET(st->window))) return G_SOURCE_REMOVE;
+    int tw, th;
+    if (!compute_guest_client_target(st, &tw, &th)) return G_SOURCE_REMOVE;
+    st->host_align_active = TRUE;
+    st->host_align_attempts = 0;
+    st->pending_active = TRUE;
+    st->pending_cw = tw;
+    st->pending_ch = th;
+    if (tw == st->cw && th == st->ch) align_guest_to_host(st);
+    else {
+        st->host_align_attempts = 1;
+        send_pending_if_possible(st);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+void wf_schedule_final_resize(WinState *st, guint delay_ms) {
+    if (!st || !st->initial_fit_done) return;
+    remove_source(&st->settle_timeout);
+    st->settle_timeout = g_timeout_add(delay_ms, final_resize_cb, st);
+}
+
+static void maybe_auto_fit(WinState *st, const char *source) {
+    (void)source;
+    if (!st->initial_fit_done || st->host_dragging || st->guest_maximized ||
+        st->req_active || st->pending_active || st->initial_timeout || st->settle_timeout ||
+        st->host_align_active)
+        return;
+    gint64 now = now_us();
+    /* Host-driven drags and pixel alignment can take a while to settle in Windows (DWM
+     * frames and watcher events arrive late). Never chase those trailing sizes by resizing
+     * the host toplevel: that is the old feedback loop. Only follow an unmistakable
+     * guest-initiated resize after a long quiet period with no host interaction. */
+    if (now - st->last_resize_request_us < 4 * G_GINT64_CONSTANT(1000000)) return;
+    if (now - st->last_host_interaction_us < 4 * G_GINT64_CONSTANT(1000000)) return;
+    if (now < st->ignore_autofit_until_us) return;
+    if (now - st->last_host_fit_us < 2 * G_GINT64_CONSTANT(1000000)) return;
+    int pw, ph;
+    pic_size(st, &pw, &ph);
+    int gw = display_w(st), gh = display_h(st);
+    if (pw <= 0 || ph <= 0 || gw <= 0 || gh <= 0) return;
+    if (ABS(pw - gw) > 96 || ABS(ph - gh) > 96) {
+        wf_fit_linux_window_to_guest(st);
+        st->last_host_fit_us = now;
+        st->last_host_interaction_us = now;
+        st->ignore_autofit_until_us = now + 2 * G_GINT64_CONSTANT(1000000);
+    }
+}
+
+void wf_win_geometry_changed(WinState *st, const char *source) {
+    if (!st) return;
+    if (st->req_active) {
+        if (ABS(st->cw - st->req_cw) <= 2 && ABS(st->ch - st->req_ch) <= 2) {
+            st->req_active = FALSE;
+            remove_source(&st->stall_timeout);
+            remove_source(&st->ack_timeout);
+            if (g_getenv("WF_RESIZE_DEBUG"))
+                wf_client_log("resize ok %#llx: guest client now %dx%d",
+                              (unsigned long long)st->wid, st->cw, st->ch);
+        } else if (g_getenv("WF_RESIZE_DEBUG")) {
+            wf_client_log("resize progress %#llx via %s: req %dx%d guest now %dx%d",
+                          (unsigned long long)st->wid, source ? source : "?",
+                          st->req_cw, st->req_ch, st->cw, st->ch);
+        }
+    }
+    if (!st->req_active) {
+        send_pending_if_possible(st);
+        align_guest_to_host(st);
+    }
+    maybe_auto_fit(st, source);
+}
+
+static gboolean drag_timeout_cb(gpointer data) {
+    WinState *st = data;
+    st->drag_timeout = 0;
+    wf_clear_host_drag(st);
+    return G_SOURCE_REMOVE;
+}
+
+void wf_on_window_configure(WinState *st) {
+    if (!st || !gtk_widget_get_mapped(GTK_WIDGET(st->window))) return;
+    gint64 now = now_us();
+    if (now < st->ignore_configure_until_us) return;
+    if (!st->initial_fit_done) return;
+    st->last_host_interaction_us = now;
+    if (st->host_dragging) {
+        remove_source(&st->drag_timeout);
+        st->drag_timeout = g_timeout_add(260, drag_timeout_cb, st);
+    }
+    if (st->guest_maximized) wf_update_content_fit(st);
+    wf_schedule_live_resize(st, 1);
+    wf_schedule_final_resize(st, 110);
+}
+
+void wf_clear_host_drag(WinState *st) {
+    if (!st) return;
+    gboolean was = st->host_dragging;
+    st->host_dragging = FALSE;
+    remove_source(&st->drag_timeout);
+    if (was) {
+        st->last_host_interaction_us = now_us();
+        wf_client_log("host interaction end %#llx", (unsigned long long)st->wid);
+        if (st->initial_fit_done) wf_schedule_final_resize(st, 110);
+    }
+}
+
+static gboolean after_unmaximize_cb(gpointer data) {
+    WinState *st = data;
+    st->restore_timeout = 0;
+    if (st->guest_maximized) return G_SOURCE_REMOVE;
+    if (st->host_dragging || !st->initial_fit_done) {
+        st->restore_timeout = g_timeout_add(150, after_unmaximize_cb, st);
+        return G_SOURCE_REMOVE;
+    }
+    wf_fit_linux_window_to_guest(st);
+    st->last_host_fit_us = now_us();
+    st->ignore_autofit_until_us = st->last_host_fit_us + 600 * 1000;
+    return G_SOURCE_REMOVE;
+}
+
+void wf_update_content_fit(WinState *st) {
+    if (!st || !st->picture) return;
+    GtkContentFit fit = GTK_CONTENT_FIT_FILL;
+    if (st->guest_maximized) {
+        int pw, ph;
+        pic_size(st, &pw, &ph);
+        int gw = display_w(st), gh = display_h(st);
+        if (pw > 0 && ph > 0 && gw > 0 && gh > 0) {
+            double host_ar = (double)pw / ph;
+            double guest_ar = (double)gw / gh;
+            /* Match maximized window to the host workarea closely enough to fill it
+             * completely (no black letterbox strip above the Windows titlebar). Only keep
+             * aspect ratio if the monitor and guest aspect differ substantially. */
+            if (ABS(host_ar - guest_ar) / guest_ar > 0.06) fit = GTK_CONTENT_FIT_CONTAIN;
+        }
+    }
+    if (st->content_fit != fit) {
+        st->content_fit = fit;
+        gtk_picture_set_content_fit(GTK_PICTURE(st->picture), fit);
+    }
+}
+
+void wf_set_guest_maximized(WinState *st, gboolean maximized) {
+    st->guest_maximized = maximized;
+    st->host_align_active = FALSE;
+    st->host_align_attempts = 0;
+    st->req_active = FALSE;
+    st->pending_active = FALSE;
+    remove_source(&st->stall_timeout);
+    remove_source(&st->ack_timeout);
+    remove_source(&st->settle_timeout);
+    gtk_picture_set_content_fit(GTK_PICTURE(st->picture), GTK_CONTENT_FIT_FILL);
+    gint64 now = now_us();
+    st->last_host_interaction_us = now;
+    st->ignore_autofit_until_us = now + 800 * 1000;
+    st->ignore_configure_until_us = now + 800 * 1000;
+    wf_client_log("guest maximize %#llx -> %s; syncing host window",
+                  (unsigned long long)st->wid, maximized ? "maximized" : "restored");
+    wf_update_content_fit(st);
+    if (maximized) gtk_window_maximize(GTK_WINDOW(st->window));
+    else {
+        gtk_window_unmaximize(GTK_WINDOW(st->window));
+        remove_source(&st->restore_timeout);
+        st->restore_timeout = g_timeout_add(250, after_unmaximize_cb, st);
+    }
+}
+
+void wf_fit_linux_window_to_guest(WinState *st) {
+    if (!st || st->host_dragging || st->guest_maximized) return;
+    st->last_host_interaction_us = now_us();
+    int win_w = gtk_widget_get_width(GTK_WIDGET(st->window));
+    int win_h = gtk_widget_get_height(GTK_WIDGET(st->window));
+    int pic_w, pic_h;
+    pic_size(st, &pic_w, &pic_h);
+    if (win_w <= 0 || win_h <= 0 || pic_w <= 0 || pic_h <= 0) return;
+    int over_w = MAX(0, win_w - pic_w);
+    int over_h = MAX(0, win_h - pic_h);
+    int guest_w = display_w(st), guest_h = display_h(st);
+    int need_w = guest_w + over_w, need_h = guest_h + over_h;
+    if (ABS(win_w - need_w) > 1 || ABS(win_h - need_h) > 1) {
+        wf_client_log("window fit %#llx: total %dx%d -> %dx%d (guest %s %dx%d)",
+                      (unsigned long long)st->wid, win_w, win_h, need_w, need_h,
+                      st->app->windows_titlebar ? "frame" : "client", guest_w, guest_h);
+        st->ignore_configure_until_us = now_us() + 500 * 1000;
+        gtk_window_set_default_size(GTK_WINDOW(st->window), need_w, need_h);
+    }
+}
+
+static gboolean window_size_sync_cb(gpointer data) {
+    WinState *st = data;
+    st->initial_timeout = 0;
+    if (!gtk_widget_get_mapped(GTK_WIDGET(st->window))) return G_SOURCE_REMOVE;
+    int win_w = gtk_widget_get_width(GTK_WIDGET(st->window));
+    int win_h = gtk_widget_get_height(GTK_WIDGET(st->window));
+    int pic_w, pic_h;
+    pic_size(st, &pic_w, &pic_h);
+    if (win_w <= 0 || win_h <= 0 || pic_w <= 0 || pic_h <= 0) return G_SOURCE_REMOVE;
+    if (st->initial_fit_done) return G_SOURCE_REMOVE;
+    int dw = 0, dh = 0;
+    gtk_window_get_default_size(GTK_WINDOW(st->window), &dw, &dh);
+    if (dw > 0 && dh > 0 && (ABS(win_w - dw) > 1 || ABS(win_h - dh) > 1)) {
+        st->initial_timeout = g_timeout_add(2, window_size_sync_cb, st);
+        return G_SOURCE_REMOVE;
+    }
+    int over_w = MAX(0, win_w - pic_w);
+    int over_h = MAX(0, win_h - pic_h);
+    st->csd_w = over_w;
+    st->csd_h = over_h;
+    st->initial_fit_done = TRUE;
+    int guest_w = display_w(st), guest_h = display_h(st);
+    int need_w = guest_w + over_w, need_h = guest_h + over_h;
+    if (ABS(win_w - need_w) > 1 || ABS(win_h - need_h) > 1) {
+        wf_client_log("window fit %#llx: total %dx%d -> %dx%d (guest %s %dx%d, csd %dx%d)",
+                      (unsigned long long)st->wid, win_w, win_h, need_w, need_h,
+                      st->app->windows_titlebar ? "frame" : "client", guest_w, guest_h, over_w, over_h);
+    }
+    /* The first live configure from set_default_size is handled by notify callbacks. */
+    if (ABS(win_w - need_w) > 1 || ABS(win_h - need_h) > 1) {
+        st->ignore_configure_until_us = now_us() + 400 * 1000;
+        gtk_window_set_default_size(GTK_WINDOW(st->window), need_w, need_h);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+void wf_schedule_window_size_sync(WinState *st, gboolean initial, guint delay_ms) {
+    if (!st) return;
+    if (!initial) {
+        wf_schedule_final_resize(st, delay_ms ? delay_ms : 90);
+        return;
+    }
+    st->resize_pending_initial = TRUE;
+    remove_source(&st->initial_timeout);
+    st->initial_timeout = g_timeout_add(25, window_size_sync_cb, st);
+}

@@ -44,9 +44,19 @@ struct IDirect3DDxgiInterfaceAccess : public IUnknown {
     virtual HRESULT STDMETHODCALLTYPE GetInterface(REFIID iid, void** p) = 0;
 };
 
+// IGraphicsCaptureSession5 (UUID from Windows SDK): MinUpdateInterval property. Not present in the
+// older MinGW metadata/header, so declare the vtable layout locally. Supported by newer Win10/11;
+// absence is handled gracefully (QueryInterface fails).
+struct IGraphicsCaptureSession5X : public IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_MinUpdateInterval(ABI::Windows::Foundation::TimeSpan* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_MinUpdateInterval(ABI::Windows::Foundation::TimeSpan value) = 0;
+};
+static const IID IID_IGraphicsCaptureSession5X =
+    {0x67c0ea62, 0x1f85, 0x5061, {0x92, 0x5a, 0x23, 0x9b, 0xe0, 0xac, 0x09, 0xcb}};
+
 static const wchar_t* kRunDir = L"D:\\winferry\\run";
 static const wchar_t* kLogDir = L"D:\\winferry\\logs";
-static const wchar_t* kPfnFile = L"D:\\winferry\\run\\shm.txt";
+static const wchar_t* kPfnFile = L"C:\\Windows\\Temp\\winferry-shm.txt";
 static const wchar_t* kLogFile = L"D:\\winferry\\logs\\agent.log";
 
 static FILE* g_log_file = nullptr;
@@ -129,6 +139,7 @@ static bool input_pop(WfInputEvent& out) {
 
 // returns seq on success, 0 on drop
 static uint32_t frame_push(uint64_t hwnd, const uint8_t* pixels, uint32_t w, uint32_t h,
+                           uint32_t content_w, uint32_t content_h,
                            const RECT& wrext, const RECT& crect, uint32_t cx, uint32_t cy) {
     EnterCriticalSection(&g_frame_cs);
     uint32_t seq = 0;
@@ -146,6 +157,7 @@ static uint32_t frame_push(uint64_t hwnd, const uint8_t* pixels, uint32_t w, uin
         WfFrameDesc d{};
         d.type = WF_FRAME_FULL; d.format = WF_FMT_BGRA8; d.window_id = hwnd;
         d.seq = (uint32_t)(fh + 1); d.width = w; d.height = h;
+        d.content_w = content_w; d.content_h = content_h;
         d.data_off = off; d.data_len = len;
         d.wx = wrext.left; d.wy = wrext.top; d.ww = wrext.right - wrext.left; d.wh = wrext.bottom - wrext.top;
         d.cx = (int32_t)cx; d.cy = (int32_t)cy; d.cw = (int32_t)crect.right; d.ch = (int32_t)crect.bottom;
@@ -182,7 +194,7 @@ static bool excluded_class(const std::wstring& cls) {
     static const wchar_t* bad[] = {
         L"Progman", L"Shell_TrayWnd", L"WorkerW", L"Shell_SecondaryTrayWnd",
         L"ApplicationFrameWindow", L"Windows.UI.Core.CoreWindow", L"TaskListThumbnailWnd",
-        L"ConsoleWindowClass", L"tooltips_class32", L"#32768", L"ForegroundStaging", L"SysShadow", L"Windows.UI.Composition.DesktopWindowContentBridge"
+        L"ConsoleWindowClass", L"tooltips_class32", L"ForegroundStaging", L"SysShadow", L"Windows.UI.Composition.DesktopWindowContentBridge"
     };
     for (auto* b : bad) if (wcscmp(cls.c_str(), b) == 0) return true;
     return false;
@@ -190,24 +202,34 @@ static bool excluded_class(const std::wstring& cls) {
 
 static bool get_window_info(HWND hwnd, WinInfo& wi) {
     if (!IsWindow(hwnd) || !IsWindowVisible(hwnd)) return false;
-    int tl = GetWindowTextLengthW(hwnd);
-    if (tl <= 0) return false;
-    wchar_t title[512] = {0}; GetWindowTextW(hwnd, title, 512);
     wchar_t cls[256] = {0}; GetClassNameW(hwnd, cls, 256);
     std::wstring wcls(cls);
     if (excluded_class(wcls)) return false;
+    const bool is_dialog = (wcls == L"#32770"); // modal dialog / message box, often empty title
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    int tl = GetWindowTextLengthW(hwnd);
+    // Popups rendered as transient Gtk.Popover overlays:
+    //  - standard Win32 menus (#32768) / ComboBox drop-down lists (ComboLBox)
+    //  - custom owner popup menus (e.g. Keil/MFC Afx:* context menus): owned top-level
+    //    WS_POPUP windows with no title.
+    const bool known_popup = (wcls == L"#32768" || _wcsicmp(wcls.c_str(), L"ComboLBox") == 0);
+    const bool owned_popup = (!is_dialog && tl <= 0 && (style & WS_POPUP) && GetWindow(hwnd, GW_OWNER) != nullptr);
+    const bool is_menu = (known_popup || owned_popup);
+    if (tl <= 0 && !is_menu && !is_dialog) return false;
+    wchar_t title[512] = {0}; if (tl > 0) GetWindowTextW(hwnd, title, 512);
     DWORD cloaked = 0;
     if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return false;
     RECT r{}; GetWindowRect(hwnd, &r);
     int rw = r.right - r.left, rh = r.bottom - r.top;
-    if (rw < 80 || rh < 60) return false;
+    // Menu popups can be as small as a single item; regular top-level windows are larger.
+    if (rw < (is_menu ? 20 : 80) || rh < (is_menu ? 12 : 60)) return false;
     RECT cr{}; GetClientRect(hwnd, &cr);
-    if (cr.right < 40 || cr.bottom < 40) return false;
+    if (cr.right < (is_menu ? 10 : 40) || cr.bottom < (is_menu ? 10 : 40)) return false;
     POINT p{0, 0}; ClientToScreen(hwnd, &p);
     DWORD pid = 0; GetWindowThreadProcessId(hwnd, &pid);
     if (pid == GetCurrentProcessId()) return false;
-    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    if (ex & WS_EX_TOOLWINDOW) return false;
+    if ((ex & WS_EX_TOOLWINDOW) && !is_menu && !is_dialog) return false;
     wi.hwnd = hwnd;
     wi.title = title; wi.cls = wcls; wi.pid = pid;
     RECT fb{};
@@ -237,6 +259,7 @@ static bool get_window_info(HWND hwnd, WinInfo& wi) {
         }
     }
     wi.flags = WF_EVTF_VISIBLE;
+    if (is_menu) wi.flags |= WF_EVTF_POPUP;
     if (IsIconic(hwnd)) wi.flags |= WF_EVTF_MINIMIZED;
     if (IsZoomed(hwnd)) wi.flags |= WF_EVTF_MAXIMIZED;
     wi.dpi = 96;
@@ -299,6 +322,14 @@ static void start_capture(HWND hwnd) {
     EnterCriticalSection(&g_caps_cs);
     auto it = g_caps.find(hwnd);
     bool exists = (it != g_caps.end());
+    // A previous capture for a recycled HWND may still be winding down after stop_capture().
+    // Let it finish and replace the map entry, otherwise the new request would only set
+    // force on the dying task and no frames would ever be produced.
+    if (exists && it->second->stop) {
+        g_caps.erase(it);
+        it = g_caps.end();
+        exists = false;
+    }
     if (!exists) {
         auto task = std::make_shared<CaptureTask>();
         task->hwnd = hwnd;
@@ -338,7 +369,8 @@ static void force_foreground(HWND hwnd) {
     SetForegroundWindow(hwnd);
     SetFocus(hwnd);
     if (attach) AttachThreadInput(my_tid, fg_tid, FALSE);
-    Sleep(10);
+    // No Sleep here: this runs on the input path; an unconditional 10ms sleep made every
+    // click/key feel sluggish when foreground activation was needed.
 }
 
 static RECT get_client_screen_rect(HWND hwnd, POINT* origin_out) {
@@ -395,14 +427,12 @@ static void handle_input(const WfInputEvent& ev) {
             break;
         case WF_INPUT_TEXT: {
             if (!IsWindow(hwnd)) break;
-            force_foreground(hwnd);
             const uint16_t* units = (const uint16_t*)&ev.a;
             inject_text_chunk(units, 16);
             break;
         }
         case WF_INPUT_KEY: {
             if (!IsWindow(hwnd)) break;
-            force_foreground(hwnd);
             inject_key((WORD)ev.a, (ev.flags & WF_INPUTF_KEYUP) != 0, (ev.flags & WF_INPUTF_EXTENDED) != 0);
             break;
         }
@@ -412,7 +442,6 @@ static void handle_input(const WfInputEvent& ev) {
         }
         case WF_INPUT_MOUSE_BUTTON: {
             if (!IsWindow(hwnd)) break;
-            force_foreground(hwnd);
             DWORD flag = 0;
             if (ev.a == 1) flag = (ev.flags & WF_INPUTF_BUTTON_DOWN) ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
             else if (ev.a == 2) flag = (ev.flags & WF_INPUTF_BUTTON_DOWN) ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
@@ -434,7 +463,77 @@ static void handle_input(const WfInputEvent& ev) {
     }
 }
 
+// ------------------------------------------------------------------ GDI fallback for popup menus
+// WGC CreateForWindow rejects Win32 #32768 menu popup windows (E_INVALIDARG). They are small,
+// short-lived and composited on screen, so capture the visible frame rect via a DIB section + BitBlt.
+static void capture_gdi_fallback(HWND hwnd, std::shared_ptr<CaptureTask> task) {
+    HDC screen = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(screen);
+    HBITMAP dib = nullptr, old_dib = nullptr; uint8_t* dib_bits = nullptr;
+    int width = 0, height = 0;
+    std::vector<uint8_t> prev, cur;
+    uint32_t sent = 0, dropped = 0;
+    ULONGLONG last_sent = 0, t_start = GetTickCount64();
+    logmsg("capture gdi fallback start hwnd=%p", (void*)hwnd);
+    while (!task->stop) {
+        if (!IsWindow(hwnd) || !IsWindowVisible(hwnd)) break;
+        RECT wr{}; GetWindowRect(hwnd, &wr);
+        RECT fb{};
+        if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &fb, sizeof(fb)))) fb = wr;
+        int w = fb.right - fb.left, h = fb.bottom - fb.top;
+        if (w <= 0 || h <= 0) { Sleep(8); continue; }
+        if (w != width || h != height || !dib) {
+            if (dib) {
+                if (old_dib) SelectObject(mem, old_dib);
+                DeleteObject(dib); dib = nullptr; old_dib = nullptr; dib_bits = nullptr;
+            }
+            width = w; height = h;
+            BITMAPINFO bmi{}; bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = width; bmi.bmiHeader.biHeight = -height;
+            bmi.bmiHeader.biPlanes = 1; bmi.bmiHeader.biBitCount = 32; bmi.bmiHeader.biCompression = BI_RGB;
+            dib = CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, (void**)&dib_bits, nullptr, 0);
+            if (dib) old_dib = (HBITMAP)SelectObject(mem, dib);
+            prev.clear();
+        }
+        if (!dib || !dib_bits) { Sleep(8); continue; }
+        BOOL ok = BitBlt(mem, 0, 0, width, height, screen, fb.left, fb.top, SRCCOPY | CAPTUREBLT);
+        if (ok) {
+            const size_t n = (size_t)width * height * 4;
+            if (cur.size() != n) cur.resize(n);
+            memcpy(cur.data(), dib_bits, n);
+            for (size_t i = 3; i < n; i += 4) cur[i] = 255; // GDI leaves alpha 0; force opaque
+            ULONGLONG now = GetTickCount64();
+            bool changed = prev.empty() || memcmp(cur.data(), prev.data(), n) != 0;
+            bool force = task->force.load() && !prev.empty();
+            if ((changed || force) && now - last_sent >= 16) {
+                RECT cr{}; GetClientRect(hwnd, &cr);
+                POINT cp{0, 0}; ClientToScreen(hwnd, &cp);
+                uint32_t cx = (uint32_t)(cp.x - fb.left), cy = (uint32_t)(cp.y - fb.top);
+                uint32_t seq = frame_push((uint64_t)(uintptr_t)hwnd, cur.data(), (uint32_t)width, (uint32_t)height,
+                                          (uint32_t)width, (uint32_t)height, wr, cr, cx, cy);
+                if (seq) {
+                    task->force = false;
+                    prev.swap(cur);
+                    last_sent = now; ++sent;
+                } else {
+                    task->force = true; ++dropped;
+                }
+            }
+        }
+        Sleep(8);
+    }
+    logmsg("capture gdi fallback stopped hwnd=%p sent=%u dropped=%u elapsed_ms=%llu", (void*)hwnd, sent, dropped,
+           (unsigned long long)(GetTickCount64() - t_start));
+    if (dib) {
+        if (old_dib) SelectObject(mem, old_dib);
+        DeleteObject(dib);
+    }
+    if (mem) DeleteDC(mem);
+    if (screen) ReleaseDC(nullptr, screen);
+}
+
 // ------------------------------------------------------------------ WGC capture thread
+static constexpr INT32 kPoolBuffers = 4; // more than 2 avoids WGC half-rate starvation on Win10
 static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task) {
     RoInitialize(RO_INIT_MULTITHREADED);
     HRESULT hr = S_OK;
@@ -464,7 +563,14 @@ static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task) {
     WindowsDeleteString(hItem);
     IGraphicsCaptureItem* item = nullptr;
     if (SUCCEEDED(hr) && interop) hr = interop->CreateForWindow(hwnd, IID___x_ABI_CWindows_CGraphics_CCapture_CIGraphicsCaptureItem, (void**)&item);
-    if (FAILED(hr) || !item) { fail("CreateForWindow", hr); if (interop) interop->Release(); insp->Release(); ctx->Release(); d3d->Release(); capture_done(hwnd, task.get()); return; }
+    if (FAILED(hr) || !item) {
+        logmsg("capture hwnd=%p WGC CreateForWindow hr=0x%08lx; using GDI fallback", (void*)hwnd, (unsigned long)hr);
+        if (interop) interop->Release();
+        insp->Release(); ctx->Release(); d3d->Release();
+        capture_gdi_fallback(hwnd, task);
+        capture_done(hwnd, task.get());
+        return;
+    }
 
     SizeInt32 sz{}; item->get_Size(&sz);
     const wchar_t* pool_cls = L"Windows.Graphics.Capture.Direct3D11CaptureFramePool";
@@ -474,14 +580,14 @@ static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task) {
     hr = RoGetActivationFactory(hPool, IID___x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFramePoolStatics2, (void**)&factory);
     if (SUCCEEDED(hr) && factory) {
         auto* s2 = reinterpret_cast<IDirect3D11CaptureFramePoolStatics2*>(factory);
-        hr = s2->CreateFreeThreaded(rtDevice, DirectXPixelFormat_B8G8R8A8UIntNormalized, 2, sz, &pool);
+        hr = s2->CreateFreeThreaded(rtDevice, DirectXPixelFormat_B8G8R8A8UIntNormalized, kPoolBuffers, sz, &pool);
         factory->Release();
     }
     if (!pool) {
         hr = RoGetActivationFactory(hPool, IID___x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFramePoolStatics, (void**)&factory);
         if (SUCCEEDED(hr) && factory) {
             auto* s1 = reinterpret_cast<IDirect3D11CaptureFramePoolStatics*>(factory);
-            hr = s1->Create(rtDevice, DirectXPixelFormat_B8G8R8A8UIntNormalized, 2, sz, &pool);
+            hr = s1->Create(rtDevice, DirectXPixelFormat_B8G8R8A8UIntNormalized, kPoolBuffers, sz, &pool);
             factory->Release();
         }
     }
@@ -500,6 +606,23 @@ static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task) {
         } else {
             logmsg("cursor-capture-disable unsupported hwnd=%p hr=0x%08lx", (void*)hwnd, (unsigned long)hr2);
         }
+        // WGC's default minimum update interval can miss every other vsync on a 60 Hz display,
+        // yielding ~30 fps. Lower it to 1 ms when IGraphicsCaptureSession5 is available.
+        IGraphicsCaptureSession5X* s5 = nullptr;
+        HRESULT hr5 = session->QueryInterface(IID_IGraphicsCaptureSession5X, (void**)&s5);
+        if (SUCCEEDED(hr5) && s5) {
+            ABI::Windows::Foundation::TimeSpan cur{0}, want{0}, after{0};
+            HRESULT hg = s5->get_MinUpdateInterval(&cur);
+            want.Duration = 10000; // 1 ms in 100 ns units
+            HRESULT hp = s5->put_MinUpdateInterval(want);
+            HRESULT hg2 = s5->get_MinUpdateInterval(&after);
+            logmsg("capture min-update-interval hwnd=%p cur=%lld want=%lld after=%lld get_hr=0x%08lx put_hr=0x%08lx get2_hr=0x%08lx",
+                   (void*)hwnd, (long long)cur.Duration, (long long)want.Duration, (long long)after.Duration,
+                   (unsigned long)hg, (unsigned long)hp, (unsigned long)hg2);
+            s5->Release();
+        } else {
+            logmsg("capture min-update-interval unsupported hwnd=%p qrh=0x%08lx", (void*)hwnd, (unsigned long)hr5);
+        }
         hr = session->StartCapture();
     }
     if (FAILED(hr) || !session) { fail("StartCapture", hr); pool->Release(); item->Release(); interop->Release(); insp->Release(); ctx->Release(); d3d->Release(); capture_done(hwnd, task.get()); return; }
@@ -510,8 +633,13 @@ static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task) {
     std::vector<uint8_t> cur, prev;
     int width = 0, height = 0;
     ULONGLONG last_sent = 0;
-    uint32_t sent_frames = 0, dropped = 0;
+    uint32_t sent_frames = 0, dropped = 0, seen_frames = 0, changed_frames = 0;
+    // Send every changed WGC frame (the old 50 ms throttle capped capture at 20 fps).
+    // Raise this only if a future high-refresh desktop floods the shared ring.
+    constexpr ULONGLONG kMinFrameIntervalMs = 0;
     ULONGLONG t_start = GetTickCount64();
+    ULONGLONG stats_t = t_start;
+    uint32_t stats_sent = 0, stats_dropped = 0, stats_seen = 0, stats_changed = 0;
 
     while (!task->stop) {
         if (!IsWindow(hwnd) || !IsWindowVisible(hwnd)) break;
@@ -520,7 +648,7 @@ static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task) {
         SizeInt32 isz{};
         if (SUCCEEDED(item->get_Size(&isz)) && isz.Width > 0 && isz.Height > 0 &&
             (isz.Width != pool_sz.Width || isz.Height != pool_sz.Height)) {
-            HRESULT hrR = pool->Recreate(rtDevice, DirectXPixelFormat_B8G8R8A8UIntNormalized, 2, isz);
+            HRESULT hrR = pool->Recreate(rtDevice, DirectXPixelFormat_B8G8R8A8UIntNormalized, kPoolBuffers, isz);
             logmsg("capture hwnd=%p pool recreate %dx%d -> %dx%d hr=0x%08lx", (void*)hwnd,
                    (int)pool_sz.Width, (int)pool_sz.Height, (int)isz.Width, (int)isz.Height, (unsigned long)hrR);
             if (SUCCEEDED(hrR)) {
@@ -531,7 +659,8 @@ static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task) {
         }
         IDirect3D11CaptureFrame* frame = nullptr;
         hr = pool->TryGetNextFrame(&frame);
-        if (FAILED(hr) || !frame) { Sleep(4); continue; }
+        if (FAILED(hr) || !frame) { Sleep(1); continue; }
+        ++seen_frames;
         SizeInt32 cs{}; frame->get_ContentSize(&cs);
         IDirect3DSurface* surf = nullptr;
         hr = frame->get_Surface(&surf);
@@ -557,25 +686,52 @@ static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task) {
                         D3D11_MAPPED_SUBRESOURCE mapped{};
                         hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mapped);
                         if (SUCCEEDED(hr)) {
-                            for (int y = 0; y < height; ++y)
-                                memcpy(cur.data() + (size_t)y * width * 4,
-                                       (const uint8_t*)mapped.pData + (size_t)y * mapped.RowPitch,
-                                       (size_t)width * 4);
-                            ctx->Unmap(staging, 0);
+                            const size_t row_bytes = (size_t)width * 4;
+                            const size_t frame_bytes = row_bytes * (size_t)height;
+                            const uint8_t* src = (const uint8_t*)mapped.pData;
+                            // Compare directly in the mapped staging texture. Unchanged frames then
+                            // cost no copy at all; changed frames are copied once into cur and once
+                            // into the shared ring (prev/cur swap avoids a third full-frame copy).
+                            bool changed = prev.empty();
+                            if (!changed) {
+                                if (mapped.RowPitch == row_bytes) {
+                                    changed = memcmp(src, prev.data(), frame_bytes) != 0;
+                                } else {
+                                    changed = false;
+                                    for (int y = 0; y < height; ++y) {
+                                        if (memcmp(src + (size_t)y * mapped.RowPitch,
+                                                   prev.data() + (size_t)y * row_bytes, row_bytes) != 0) {
+                                            changed = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                             ULONGLONG now = GetTickCount64();
-                            bool changed = prev.empty() || memcmp(cur.data(), prev.data(), cur.size()) != 0;
                             bool force = task->force.load() && !prev.empty();
-                            if ((changed || force) && now - last_sent >= 50) {
+                            if (changed || force) ++changed_frames;
+                            if ((changed || force) && (kMinFrameIntervalMs == 0 || now - last_sent >= kMinFrameIntervalMs)) {
+                                if (cur.size() != frame_bytes) cur.resize(frame_bytes);
+                                if (mapped.RowPitch == row_bytes) {
+                                    memcpy(cur.data(), src, frame_bytes);
+                                } else {
+                                    for (int y = 0; y < height; ++y)
+                                        memcpy(cur.data() + (size_t)y * row_bytes,
+                                               src + (size_t)y * mapped.RowPitch, row_bytes);
+                                }
                                 RECT wr{}; GetWindowRect(hwnd, &wr);
                                 RECT fb{};
                                 if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &fb, sizeof(fb)))) fb = wr;
                                 POINT cp{0, 0}; ClientToScreen(hwnd, &cp);
                                 RECT cr{}; GetClientRect(hwnd, &cr);
                                 uint32_t cx = (uint32_t)(cp.x - fb.left), cy = (uint32_t)(cp.y - fb.top);
-                                uint32_t seq = frame_push((uint64_t)(uintptr_t)hwnd, cur.data(), (uint32_t)width, (uint32_t)height, wr, cr, cx, cy);
+                                uint32_t cw_vis = (cs.Width > 0 && cs.Height > 0) ? (uint32_t)cs.Width : (uint32_t)width;
+                                uint32_t ch_vis = (cs.Width > 0 && cs.Height > 0) ? (uint32_t)cs.Height : (uint32_t)height;
+                                uint32_t seq = frame_push((uint64_t)(uintptr_t)hwnd, cur.data(), (uint32_t)width, (uint32_t)height,
+                                                          cw_vis, ch_vis, wr, cr, cx, cy);
                                 if (seq) {
                                     task->force = false;
-                                    prev = cur;
+                                    prev.swap(cur);
                                     last_sent = now; ++sent_frames;
                                 } else {
                                     task->force = true;
@@ -583,6 +739,7 @@ static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task) {
                                     if ((dropped & 31) == 1) logmsg("capture hwnd=%p frame dropped (ring full) dropped=%u", (void*)hwnd, dropped);
                                 }
                             }
+                            ctx->Unmap(staging, 0);
                         }
                     }
                     tex->Release();
@@ -592,7 +749,22 @@ static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task) {
             surf->Release();
         }
         frame->Release();
-        Sleep(4);
+        ULONGLONG loop_now = GetTickCount64();
+        if (loop_now - stats_t >= 5000) {
+            uint32_t ds = sent_frames - stats_sent, dd = dropped - stats_dropped;
+            uint32_t dseen = seen_frames - stats_seen, dchg = changed_frames - stats_changed;
+            if (ds || dd || dseen || dchg) {
+                double secs = (double)(loop_now - stats_t) / 1000.0;
+                logmsg("capture stats hwnd=%p seen_fps=%.1f changed_fps=%.1f sent_fps=%.1f sent=+%u dropped=+%u total_sent=%u total_dropped=%u",
+                       (void*)hwnd, (double)dseen / secs, (double)dchg / secs, (double)ds / secs,
+                       ds, dd, sent_frames, dropped);
+            }
+            stats_t = loop_now; stats_sent = sent_frames; stats_dropped = dropped;
+            stats_seen = seen_frames; stats_changed = changed_frames;
+        }
+        // Do not sleep after consuming a frame: only back off briefly when the pool is empty.
+        // This keeps latency at one vsync instead of burning 4 ms per frame (which capped 60 Hz
+        // sources at ~30 fps).
     }
     ULONGLONG elapsed = GetTickCount64() - t_start;
     logmsg("capture stopped hwnd=%p sent=%u dropped=%u elapsed_ms=%llu", (void*)hwnd, sent_frames, dropped, (unsigned long long)elapsed);
@@ -670,10 +842,124 @@ static void watcher_thread() {
 }
 
 static void input_thread() {
-    WfInputEvent ev{};
+    static thread_local WfInputEvent batch[WF_INPUT_CAP];
     for (;;) {
-        while (input_pop(ev)) handle_input(ev);
-        Sleep(3);
+        int n = 0;
+        WfInputEvent ev{};
+        while (n < (int)WF_INPUT_CAP && input_pop(ev)) batch[n++] = ev;
+        for (int i = 0; i < n; i++) {
+            // Drop older mouse moves when a newer move is already queued next: avoids
+            // pointer-motion floods delaying the following click/key/text event.
+            if (batch[i].type == WF_INPUT_MOUSE_MOVE && i + 1 < n &&
+                batch[i + 1].type == WF_INPUT_MOUSE_MOVE)
+                continue;
+            handle_input(batch[i]);
+        }
+        if (n == 0) Sleep(1);
+    }
+}
+
+// ------------------------------------------------------------------ clipboard bridge (text)
+static std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+    return w;
+}
+
+static std::wstring read_windows_clipboard() {
+    std::wstring out;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (!OpenClipboard(nullptr)) { Sleep(20); continue; }
+        HANDLE h = GetClipboardData(CF_UNICODETEXT);
+        if (h) {
+            const wchar_t* p = (const wchar_t*)GlobalLock(h);
+            if (p) {
+                size_t maxc = GlobalSize(h) / sizeof(wchar_t);
+                size_t len = 0;
+                while (len < maxc && p[len]) ++len;
+                out.assign(p, len);
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+        break;
+    }
+    return out;
+}
+
+static bool write_windows_clipboard(const std::wstring& text) {
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (!OpenClipboard(nullptr)) { Sleep(20); continue; }
+        EmptyClipboard();
+        size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+        HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        bool ok = false;
+        if (h) {
+            void* dst = GlobalLock(h);
+            if (dst) {
+                memcpy(dst, text.c_str(), bytes);
+                GlobalUnlock(h);
+                if (SetClipboardData(CF_UNICODETEXT, h)) { ok = true; h = nullptr; }
+            }
+            if (h) GlobalFree(h);
+        }
+        CloseClipboard();
+        return ok;
+    }
+    return false;
+}
+
+static void clipboard_thread() {
+    std::string last_text;
+    uint64_t last_seq = g_ctl->clip_seq;
+    {
+        std::wstring cur = read_windows_clipboard();
+        if (!cur.empty()) last_text = to_utf8(cur);
+    }
+    logmsg("clipboard bridge started seq=%llu initial_len=%zu", (unsigned long long)last_seq, last_text.size());
+    for (;;) {
+        uint64_t seq = g_ctl->clip_seq;
+        if (seq != last_seq) {
+            uint32_t src = g_ctl->clip_source;
+            if (src == 2) {
+                uint64_t len = g_ctl->clip_len;
+                if (len > WF_CLIP_SIZE) len = WF_CLIP_SIZE;
+                std::string text((size_t)len, '\0');
+                memcpy(text.data(), g_buf + WF_CLIP_OFF, (size_t)len);
+                if (g_ctl->clip_seq == seq) {
+                    if (text != last_text) {
+                        if (write_windows_clipboard(utf8_to_wide(text))) {
+                            last_text = text;
+                            logmsg("clipboard host->guest len=%zu", text.size());
+                        }
+                    }
+                    last_seq = seq;
+                }
+            } else {
+                last_seq = seq;
+            }
+        }
+        std::wstring cur = read_windows_clipboard();
+        std::string text = to_utf8(cur);
+        if (!text.empty() && text != last_text) {
+            size_t stored = std::min<size_t>(text.size(), WF_CLIP_SIZE);
+            memcpy(g_buf + WF_CLIP_OFF, text.data(), stored);
+            MemoryBarrier();
+            g_ctl->clip_len = (uint64_t)stored;
+            g_ctl->clip_source = 1; // guest (Windows) clipboard
+            MemoryBarrier();
+            uint64_t new_seq = seq + 1;
+            InterlockedExchange64((volatile LONG64*)&g_ctl->clip_seq, (LONG64)new_seq);
+            last_seq = new_seq;
+            last_text = text;
+            logmsg("clipboard guest->host len=%zu stored=%zu", text.size(), stored);
+        } else if (text.empty()) {
+            last_text.clear();
+        }
+        Sleep(100);
     }
 }
 
@@ -743,6 +1029,7 @@ int main(int argc, char** argv) {
 
     std::thread(watcher_thread).detach();
     std::thread(input_thread).detach();
+    std::thread(clipboard_thread).detach();
 
     for (;;) {
         WfCommand cmd{};
@@ -766,6 +1053,19 @@ int main(int argc, char** argv) {
                            (void*)hwnd, nx, ny, nw, nh, (int)ok,
                            (long)before.left, (long)before.top, (long)(before.right - before.left), (long)(before.bottom - before.top),
                            (long)after.left, (long)after.top, (long)(after.right - after.left), (long)(after.bottom - after.top));
+                    // Reply with the fresh geometry immediately: waiting for the 120ms watcher
+                    // (or for WGC to recreate its frame pool) made host-driven live resize
+                    // acknowledgements lag by hundreds of ms and caused stale drag targets.
+                    if (ok) {
+                        WinInfo wi;
+                        if (get_window_info(hwnd, wi)) {
+                            EnterCriticalSection(&g_wins_cs);
+                            g_wins[hwnd] = wi;
+                            WfEvent ue; fill_event(ue, WF_EVT_WINDOW_UPDATE, wi);
+                            evt_push(ue);
+                            LeaveCriticalSection(&g_wins_cs);
+                        }
+                    }
                     break;
                 }
                 case WF_CMD_HELLO: {
@@ -780,7 +1080,7 @@ int main(int argc, char** argv) {
                 default: logmsg("unknown cmd type=%u hwnd=%p", cmd.type, (void*)hwnd); break;
             }
         }
-        Sleep(4);
+        Sleep(1);
     }
     return 0;
 }

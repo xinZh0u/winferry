@@ -10,3 +10,7 @@ __pycache__/
 
 # Large capture dumps
 *.bmp
+
+# Native Linux build output and local GTK dev sysroot
+/linux/build/
+/.deps/

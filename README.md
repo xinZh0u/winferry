@@ -1,66 +1,128 @@
 # WinFerry（窗渡）
 
-**把 KVM/QEMU 中 Windows 10 的应用窗口，直接透传成 Linux 上的原生 GTK4 Wayland 独立窗口。**
+把 Windows 10 KVM/QEMU 虚拟机里的应用窗口，作为独立的 Linux（GTK4）桌面窗口透传出来。
 
-WinFerry 不依赖 RDP：Windows 代理通过 Windows Graphics Capture（WGC）抓取单个应用窗口，经 AWE 锁页缓冲区和 QEMU guest RAM memfd 共享给 Linux 客户端；每个窗口在 Linux 上是独立的 GTK4 窗口，可各自出现在任务栏、Alt+Tab 中，键鼠输入和宿主中文输入法（IBus/libpinyin）直接回注到对应的 Windows 窗口。
+## 当前实现
 
-> 当前为 Phase 1 垂直切片原型：单文件 Windows 代理 + 单进程 Linux 客户端，已验证窗口采集显示、键鼠输入、中文输入法、候选窗定位与窗口缩放回写。
+WinFerry 已经切换为原生程序：
 
-## 当前能力
+| 组件 | 技术栈 | 作用 |
+| --- | --- | --- |
+| **WinFerry 控制中心** `winferry-control` | 纯 C17 + GTK4/GLib/GIO | 一个统一 UI 程序，包含 **应用 / USB 直通 / 设置** 三个页面 |
+| **转发客户端** `winferry-client` | 纯 C17 + GTK4/GLib/GIO | 独立运行，把 Windows 窗口显示为 GTK4 窗口，处理输入、输入法、弹出菜单、剪贴板、实时缩放 |
+| **公共核心** `winferry-core` | 纯 C17 + GLib/GIO | 协议、共享内存环、QGA、配置、JSON、子进程工具 |
+| **Windows 代理** `winferry-agent` | C++20（项目中唯一 C++ 模块） | Win32 + WGC + WinRT + D3D11：窗口跟踪、抓帧、`SendInput`、剪贴板、命令处理 |
+| **共享内存 helper** `winferry-shm-helper` | C | root 系统服务，向客户端转交 QEMU guest RAM memfd |
 
-- **窗口级共享内存透传**：WGC 逐窗口抓帧（BGRA），AWE 64 MiB 锁页缓冲区，QEMU guest RAM memfd 映射；Linux 轮询事件/帧/输入环并显示独立 GTK4 窗口。
-- **窗口裁剪与光标**：按 DWM 可见边框计算客户区裁剪；采集时关闭 Windows 光标捕获，由 Linux 窗口显示本地光标。
-- **键鼠输入回注**：键盘、鼠标移动/按键/滚轮经共享输入环，由 Windows 代理 `SendInput` 注入；支持 Ctrl/Alt 组合键和特殊键。
-- **宿主中文输入法**：每窗口 `Gtk.IMMulticontext`（IBus/fcitx），组词、选候选、`commit` 文本注入 Windows；候选窗锚定 Windows 真实文本光标（`GetGUIThreadInfo`），不跟随鼠标。
-- **窗口缩放同步**：Linux 窗口缩放后通过 `WF_CMD_WINDOW_SET_RECT` 回写 guest `SetWindowPos`，并重建 WGC FramePool，Windows 按新尺寸重新排版和采集，不再只是拉伸旧帧。
-- **故障恢复**：客户端校验代理心跳，异常时可通过 QGA 自动重启 Windows 计划任务。
+旧 Qt6 工具已经移除，由统一的 GTK4 控制中心替代；`host/` 下的 Python 原型与 `run_demo.sh` 仅作为历史行为参考保留，不再是主线入口。
 
-## 已知限制
+## 主要能力
 
-- 仅支持 SATA 路径的物理 Windows C: 虚拟机；不包含 USB/音频/文件系统透传。
-- UWP 窗口（`ApplicationFrameWindow` / `CoreWindow`）采集尚未兼容。
-- 弹窗/菜单（GtkPopover）、模态 transient-for、剪贴板、托盘/通知、窗口移动同步尚未实现。
-- 采集线程仍为整帧 BGRA 拷贝，并有 50ms（≤20fps）节流，尚未做瓦片差分和高刷新率优化。
-- Windows 桌面刷新率受 QXL 驱动限制（约 60–75Hz）；144Hz 对齐宿主机方案待后续处理（见 `docs/PHASE1-STATUS.md`）。
-- `phase1_demo.py` 为单进程开发原型，后续拆分 `winferry-daemon` + `winferry-client` + D-Bus。
+- **共享内存窗口透传**：WGC 抓帧 → AWE 物理内存 → QEMU guest RAM memfd → Linux 直接映射，不依赖 RDP/SPICE 画面通道。
+- **统一控制中心**：
+  - 应用页：通过 QGA 读取 Windows 开始菜单软件，搜索筛选，以独立 WinFerry 窗口启动；顶部有“窗口直通：开/关”开关。
+  - USB 页：列出宿主 USB 设备，通过 libvirt/QEMU `usb-host` 即时转发/断开；支持持久化的“自动直通”规则（未插入设备可查看和取消），自动清理失效 hostdev。
+  - 设置页：虚拟机名、项目目录、窗口直通开关、原生 Windows 标题栏模式、启动后最小化。
+- **独立转发客户端**：
+  - 默认保留 Linux 原生标题栏；`--windows-titlebar` 为无边框并直接显示 Windows 原生标题栏。
+  - 拖动缩放实时更新：单在途请求 + 最新待发尺寸，绝不堆积队列；宿主窗口不被 guest 帧反向改尺寸，停止后做有界像素对齐。
+  - 弹出菜单/下拉框/MFC 自定义弹出窗口用 `GtkPopover` 渲染并转发鼠标/滚轮。
+  - IBus/libpinyin 输入法组合输入，候选窗锚定 Windows `GetGUIThreadInfo().rcCaret`。
+  - 剪贴板纯文本双向同步（支持中文 UTF-8）。
+  - 键盘快捷键（Ctrl/Alt 组合、Shift+方向键选择文本、F1–F12 等）与鼠标/滚轮输入。
 
 ## 目录结构
 
 ```text
-agent-win/        Windows 代理（C++20 / MinGW-w64 / WGC + D3D11）
-  src/            winferry_agent.cpp
-  spike/          Phase 0 验证程序（AWE、WGC、SendInput 等）
-protocol/         共享协议头 winferry_protocol.h
-helper/           root 共享内存 fd 转交助手（C + systemd service）
-host/winferry/    Linux 客户端（Python 3 / GTK4 / Wayland）
-host/tests/       输入法、XTest 端到端等验证脚本
-scripts/          helper 安装与 guest agent 重启脚本
-docs/             Phase 0/1 进度记录与规划
-run_demo.sh       客户端启动脚本
+winferry/
+├── linux/
+│   ├── CMakeLists.txt
+│   ├── core/                 # 纯 C 公共库
+│   ├── client/               # winferry-client（窗口转发）
+│   └── control/              # winferry-control（统一控制中心）
+├── agent-win/src/winferry_agent.cpp   # Windows 代理（C++20）
+├── protocol/winferry_protocol.h       # 共享内存协议头
+├── helper/winferry-shm-helper.c       # root memfd helper
+├── scripts/
+│   ├── build-linux.sh
+│   ├── install-linux.sh
+│   ├── linux-env.sh
+│   ├── setup-gtk4-dev-local.sh
+│   └── restart-guest-agent.sh
+├── docs/                     # 项目文档（架构、协议、代码阅读、开发指南）
+└── host/                     # 旧 Python 原型（历史参考）
 ```
 
-## 快速了解
+## 快速开始（Linux）
 
-- 进度与已验证结果：`docs/PHASE1-STATUS.md`
-- Phase 0 验证记录：`docs/PHASE0-STATUS.md`
-- 设计规划：`docs/PLAN.md`
+### 1. 准备依赖与构建
 
-### 运行前置
-
-- 宿主机：KVM/QEMU、libvirt、GTK4/PyGObject、IBus/libpinyin（或 fcitx）、已安装的 `winferry-shm-helper.service`。
-- Windows guest：管理员交互会话中运行的 `WinFerryAgent` 计划任务，已授予 `SeLockMemoryPrivilege`，并运行 QEMU Guest Agent。
+推荐系统安装 `libgtk-4-dev`：
 
 ```bash
-# Linux 客户端（先确保 winferry-shm-helper.service 与 Windows 代理在运行）
-./run_demo.sh --match Notepad
-
-# 调试：直接发送 Unicode 文本 / 向 IMContext 注入拼音键码
-./run_demo.sh --match Notepad --test-text "你好 WinFerry"
-./run_demo.sh --match Notepad --test-ime
+sudo apt install build-essential cmake ninja-build pkg-config libgtk-4-dev libvirt-clients
 ```
 
-Windows 代理编译方式见 `agent-win/src/winferry_agent.cpp` 文件头注释（MinGW-w64，需要 `fixinc` 修正头文件，见 `agent-win/spike/make_fixinc.py`）。
+如果系统只有 GTK4 运行时、没有 root 权限，也可以用项目自带的无 root 本地 dev sysroot：
 
-## License
+```bash
+scripts/setup-gtk4-dev-local.sh
+```
 
-GPL-3.0，见 `LICENSE`。
+然后构建并安装：
+
+```bash
+scripts/build-linux.sh
+scripts/install-linux.sh
+```
+
+产物：
+
+- `linux/build/winferry-client`、`linux/build/winferry-control`
+- 安装到 `~/.local/bin/winferry-client`、`~/.local/bin/winferry-control`
+- 桌面入口：`~/.local/share/applications/winferry-control.desktop`
+
+### 2. 准备虚拟机与代理
+
+- QEMU 虚拟机（默认名 `win10-phys`）命令行包含 `guest=win10-phys`，使用 `memory-backend-memfd`，QGA 可用。
+- root 服务 `winferry-shm-helper` 正在运行（见 `helper/winferry-shm-helper.service`、`scripts/install-helper.sh`）。
+- Windows guest 内计划任务 `WinFerryAgent` 以交互式管理员会话运行 `C:\Windows\Temp\winferry-agent.exe`。
+- 首次使用或更新协议后，按照 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) 第 6 节重新编译并部署代理。
+
+### 3. 使用
+
+```bash
+winferry-control
+```
+
+控制中心首次启动会自动读取 Windows 软件列表；“应用”页点击“启动选中软件”即可打开独立 WinFerry 窗口。也可以单独调试转发客户端：
+
+```bash
+winferry-client --match notepad --domain win10-phys --windows-titlebar
+```
+
+## 配置与日志
+
+| 路径 | 说明 |
+| --- | --- |
+| `~/.config/WinFerry/winferry.conf` | 统一设置与 USB 自动直通规则（首次运行会迁移旧配置） |
+| `~/.config/winferry-appcenter/match_terms.txt` | 窗口匹配关键字（每行一个，客户端热重载） |
+| `~/.local/state/winferry-appcenter/client.pid` | 转发客户端 PID |
+| `~/.local/state/winferry-appcenter/client.log` | 转发客户端日志 |
+
+## 文档
+
+- [docs/README.md](docs/README.md)：文档导航
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：架构与数据流
+- [docs/CODE-READING.md](docs/CODE-READING.md)：详细通俗的代码阅读文档
+- [docs/PROTOCOL.md](docs/PROTOCOL.md)：共享内存协议说明
+- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)：开发、构建、部署、调试与扩展指南
+- [docs/GPU-VIRTUALIZATION.md](docs/GPU-VIRTUALIZATION.md)：GPU 虚拟化（virtio-gpu Venus 共享核显 + vgpu3d）准备与切换指南
+- [linux/README.md](linux/README.md)：Linux 原生源码目录速查
+
+## 已知限制
+
+- 剪贴板目前只同步纯文本，不同步图片、文件、HTML/富文本。
+- USB 自动直通依赖控制中心保持运行；控制中心不会修改虚拟机持久 XML，VM 重启后 live hostdev 会清空。
+- 无边框模式双击 Windows 标题栏最大化/还原尚未实现（单击拖动和 6px 边缘缩放已支持）。
+- Windows 144Hz 刷新率优化按需求暂缓，当前保留 QXL。

@@ -27,6 +27,8 @@ WF_FRAME_CAP = 256
 WF_FRAME_SIZE = 128
 WF_DATA_OFF = 1048576
 WF_DATA_SIZE = 48 * 1024 * 1024
+WF_CLIP_OFF = 50 * 1024 * 1024
+WF_CLIP_SIZE = 1 * 1024 * 1024
 
 WF_CTL_EVT_HEAD = 64
 WF_CTL_EVT_TAIL = 128
@@ -42,6 +44,9 @@ WF_CTL_HEARTBEAT_MS = 704
 WF_CTL_AGENT_PID = 768
 WF_CTL_SESSION_STATE = 832
 WF_CTL_SESSION_NAME = 896
+WF_CTL_CLIP_SEQ = 928
+WF_CTL_CLIP_LEN = 992
+WF_CTL_CLIP_SOURCE = 1056
 
 WF_EVT_WINDOW_ADD = 1
 WF_EVT_WINDOW_UPDATE = 2
@@ -51,6 +56,7 @@ WF_EVTF_VISIBLE = 0x1
 WF_EVTF_MINIMIZED = 0x2
 WF_EVTF_MAXIMIZED = 0x4
 WF_EVTF_TOOLWINDOW = 0x8
+WF_EVTF_POPUP = 0x10
 WF_EVTF_CAPTURE_FAIL = 0x80000000
 
 WF_CMD_CAPTURE_START = 1
@@ -78,7 +84,7 @@ WF_FMT_BGRA8 = 1
 EVT_FMT = struct.Struct('<IIQII8iI4i184s52s8s')
 CMD_FMT = struct.Struct('<IIQiiii8I')
 INPUT_FMT = struct.Struct('<IIQiiii4I')
-FRAME_FMT = struct.Struct('<IIQIIIIII8iQ48s')
+FRAME_FMT = struct.Struct('<IIQIIIIIII8iQ44s')
 assert EVT_FMT.size == WF_EVT_SIZE, EVT_FMT.size
 assert CMD_FMT.size == WF_CMD_SIZE, CMD_FMT.size
 assert INPUT_FMT.size == WF_INPUT_SIZE, INPUT_FMT.size
@@ -128,18 +134,20 @@ def pack_input_text(window_id, text: str):
     return out
 
 
-def pack_frame_desc(type_, fmt, window_id, seq, width, height, data_off, data_len, rect, client, timestamp_ms):
-    return FRAME_FMT.pack(type_, fmt, window_id, seq, width, height, data_off, data_len, 0,
+def pack_frame_desc(type_, fmt, window_id, seq, width, height, content_w, content_h,
+                    data_off, data_len, rect, client, timestamp_ms):
+    return FRAME_FMT.pack(type_, fmt, window_id, seq, width, height, content_w, content_h,
+                          data_off, data_len,
                           rect[0], rect[1], rect[2], rect[3],
                           client[0], client[1], client[2], client[3],
-                          timestamp_ms, b'\0' * 48)
+                          timestamp_ms, b'\0' * 44)
 
 
 def unpack_frame_desc(data):
     v = FRAME_FMT.unpack(data)
     return dict(type=v[0], fmt=v[1], window_id=v[2], seq=v[3], width=v[4], height=v[5],
-                data_off=v[6], data_len=v[7], rect=v[9:13], client=v[13:17],
-                timestamp_ms=v[17])
+                content_w=v[6], content_h=v[7], data_off=v[8], data_len=v[9],
+                rect=v[10:14], client=v[14:18], timestamp_ms=v[18])
 
 
 # q35 guest RAM layout for this VM (12 GiB total): 2 GiB below the 4 GiB PCI MMIO hole and
@@ -215,6 +223,12 @@ class GuestMemory:
 
     def ctl_set_u64(self, off, val):
         struct.pack_into('<Q', self.mm, self.phys(0, off), val)
+
+    def ctl_u32(self, off):
+        return struct.unpack_from('<I', self.mm, self.phys(0, off))[0]
+
+    def ctl_set_u32(self, off, val):
+        struct.pack_into('<I', self.mm, self.phys(0, off), val)
 
     def ctl_header(self):
         h = self.read(0, 64)

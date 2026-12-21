@@ -39,6 +39,8 @@ extern "C" {
 #define WF_FRAME_SIZE        128u
 #define WF_DATA_OFF          1048576u /* 1 MiB */
 #define WF_DATA_SIZE         (48u * 1024u * 1024u)
+#define WF_CLIP_OFF          (50u * 1024u * 1024u) /* dedicated UTF-8 text clipboard slot */
+#define WF_CLIP_SIZE         (1u * 1024u * 1024u)
 
 /* Offsets inside WfControl (used by Python side). */
 #define WF_CTL_EVT_HEAD      64u
@@ -55,6 +57,9 @@ extern "C" {
 #define WF_CTL_AGENT_PID     768u
 #define WF_CTL_SESSION_STATE 832u
 #define WF_CTL_SESSION_NAME  896u
+#define WF_CTL_CLIP_SEQ      928u
+#define WF_CTL_CLIP_LEN      992u
+#define WF_CTL_CLIP_SOURCE   1056u
 
 /* Window event types */
 #define WF_EVT_WINDOW_ADD     1u
@@ -66,6 +71,7 @@ extern "C" {
 #define WF_EVTF_MINIMIZED     0x2u
 #define WF_EVTF_MAXIMIZED     0x4u
 #define WF_EVTF_TOOLWINDOW    0x8u
+#define WF_EVTF_POPUP         0x10u
 #define WF_EVTF_CAPTURE_FAIL  0x80000000u
 
 /* Command types (host -> agent) */
@@ -122,7 +128,10 @@ typedef struct WfControl {
     uint32_t session_state;
     uint8_t  _pad_session_state[60];
     char     session_name[32];
-    uint8_t  _pad[4096 - 928];
+    volatile uint64_t clip_seq;    uint8_t _pad_clip_seq[56];
+    volatile uint64_t clip_len;    uint8_t _pad_clip_len[56];
+    uint32_t clip_source;          uint8_t _pad_clip_source[60];
+    uint8_t  _pad[4096 - 1120];
 } WfControl;
 
 typedef struct WfEvent {
@@ -163,13 +172,14 @@ typedef struct WfFrameDesc {
     uint32_t seq;
     uint32_t width;
     uint32_t height;
+    uint32_t content_w;    /* visible WGC frame size (excludes invisible DWM borders) */
+    uint32_t content_h;
     uint32_t data_off;     /* offset inside data ring */
     uint32_t data_len;
-    uint32_t reserved0;
     int32_t  wx, wy, ww, wh;
     int32_t  cx, cy, cw, ch;
     uint64_t timestamp_ms;
-    uint8_t  pad[128 - 80];
+    uint8_t  pad[44];
 } WfFrameDesc;
 
 #pragma pack(pop)

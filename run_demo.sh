@@ -1,6 +1,8 @@
 #!/bin/bash
 # WinFerry Phase-1 demo launcher (GTK4 client).
-# Usage: ./run_demo.sh [--match Notepad] [--test-text "中文测试"]
+# Usage: ./run_demo.sh [--match Notepad] [--windows-titlebar] [--test-text "中文测试"]
+#   default: Linux native titlebar + guest client area
+#   --windows-titlebar: undecorated Linux window + full Windows window (Windows titlebar)
 set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR/host"

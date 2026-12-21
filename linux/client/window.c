@@ -1,0 +1,814 @@
+/* Forwarded Linux windows: GTK4 toplevel, input, IME, drag/resize grips and dialogs. */
+#include "wf_client.h"
+#include <math.h>
+#include <string.h>
+
+typedef struct {
+    App *app;
+    guint64 wid;
+} WinRetryCtx;
+
+/* ---------------- geometry / helpers ---------------- */
+
+WinState *wf_window_find(App *app, guint64 wid) {
+    return wf_map_get_u64(app->windows, wid);
+}
+
+static gboolean window_matches_ev(App *app, const WfEvent *ev) {
+    char *title = wf_safe_str(ev->title, sizeof(ev->title));
+    char *cls = wf_safe_str(ev->cls, sizeof(ev->cls));
+    gboolean match = TRUE;
+    if (app->match_file && *app->match_file) {
+        match = FALSE;
+        char *hay = g_strdup_printf("%s %s", title, cls);
+        char *hay_l = g_ascii_strdown(hay, -1);
+        for (guint i = 0; i < app->match_terms->len; i++) {
+            const char *t = g_array_index(app->match_terms, char *, i);
+            if (t && *t && strstr(hay_l, t)) { match = TRUE; break; }
+        }
+        g_free(hay_l); g_free(hay);
+    } else if (app->match && *app->match) {
+        match = FALSE;
+        char *tl = g_ascii_strdown(title, -1);
+        char *cl = g_ascii_strdown(cls, -1);
+        char *needle = g_ascii_strdown(app->match, -1);
+        match = strstr(tl, needle) || strstr(cl, needle);
+        g_free(tl); g_free(cl); g_free(needle);
+    }
+    g_free(title); g_free(cls);
+    return match;
+}
+
+static gboolean has_filter(const App *app) {
+    return (app->match && *app->match) || (app->match_file && *app->match_file);
+}
+
+static gboolean dialog_parent_for(App *app, const WfEvent *ev, guint64 *out_wid) {
+    gboolean found = FALSE;
+    guint64 fallback = 0;
+    GHashTableIter it;
+    gpointer k, v;
+    g_hash_table_iter_init(&it, app->windows);
+    while (g_hash_table_iter_next(&it, &k, &v)) {
+        WinState *st = v;
+        if (st->ev.pid != ev->pid || !strcmp(st->ev.cls, "#32770")) continue;
+        fallback = st->wid;
+        if (st->wid == app->active_wid) { *out_wid = st->wid; return TRUE; }
+        found = TRUE;
+    }
+    if (found) { *out_wid = fallback; return TRUE; }
+    return FALSE;
+}
+
+/* ---------------- IME ---------------- */
+
+static void apply_im_anchor_impl(WinState *st, const char *source) {
+    if (!st || !st->im) return;
+    int ax = st->im_ax, ay = st->im_ay, ah = st->im_ah;
+    int pw = gtk_widget_get_width(st->picture), ph = gtk_widget_get_height(st->picture);
+    double x, y, h;
+    if (st->app->windows_titlebar) {
+        int dw = st->content_w ? st->content_w : st->frame_w;
+        int dh = st->content_h ? st->content_h : st->frame_h;
+        if (pw > 0 && ph > 0 && dw > 0 && dh > 0) {
+            double fx = ax + st->frame_cx, fy = ay + st->frame_cy;
+            x = fx * pw / dw; y = fy * ph / dh; h = MAX(12.0, ah * ph / (double)dh);
+        } else { x = ax; y = ay; h = MAX(12, ah); }
+    } else if (pw > 0 && ph > 0 && st->cw > 0 && st->ch > 0) {
+        x = (double)ax * pw / st->cw; y = (double)ay * ph / st->ch;
+        h = MAX(12.0, ah * ph / (double)st->ch);
+    } else { x = ax; y = ay; h = MAX(12, ah); }
+    GdkRectangle r = { (int)lround(x), (int)lround(y), 1, MAX(12, (int)lround(h)) };
+    gtk_im_context_set_cursor_location(st->im, &r);
+    if ((!source || (strcmp(source, "resize") && strcmp(source, "frame"))) || g_getenv("WF_CURSOR_DEBUG"))
+        wf_client_log("IM anchor %#llx client=(%d,%d,h=%d) widget=(%d,%d,h=%d) %s",
+                      (unsigned long long)st->wid, ax, ay, ah, r.x, r.y, r.height, source ? source : "");
+}
+
+void wf_apply_im_anchor(WinState *st, const char *source) {
+    apply_im_anchor_impl(st, source);
+}
+
+void wf_set_im_anchor(WinState *st, int ax, int ay, int ah, const char *source) {
+    if (!st) return;
+    ah = MAX(12, ah);
+    if (st->im_anchor_set && st->im_ax == ax && st->im_ay == ay && st->im_ah == ah) return;
+    st->im_anchor_set = TRUE;
+    st->im_ax = ax; st->im_ay = ay; st->im_ah = ah;
+    wf_apply_im_anchor(st, source);
+}
+
+void wf_update_im_anchor_from_event(WinState *st, const WfEvent *ev) {
+    if (ev->caret_w > 0 && ev->caret_h > 0)
+        wf_set_im_anchor(st, ev->caret_x, ev->caret_y, ev->caret_h, "caret");
+}
+
+static void im_commit_cb(GtkIMContext *im, char *text, gpointer data) {
+    (void)im;
+    WinState *st = data;
+    if (!text || !*text) return;
+    wf_client_log("IM commit '%s' -> %#llx @%.3f", text, (unsigned long long)st->wid,
+                  (double)g_get_monotonic_time() / 1e6);
+    wf_app_send_text(st->app, st->wid, text);
+}
+
+static void im_preedit_changed_cb(GtkIMContext *im, gpointer data) {
+    WinState *st = data;
+    char *text = NULL;
+    PangoAttrList *attrs = NULL;
+    int cursor = 0;
+    gtk_im_context_get_preedit_string(im, &text, &attrs, &cursor);
+    if (text && *text)
+        wf_client_log("IM preedit %#llx '%s' (cursor=%d) @%.3f", (unsigned long long)st->wid,
+                      text, cursor, (double)g_get_monotonic_time() / 1e6);
+    g_free(text);
+    if (attrs) pango_attr_list_unref(attrs);
+}
+
+static gboolean im_delete_cb(GtkIMContext *im, int offset, int n_chars, gpointer data) {
+    (void)im; (void)offset;
+    WinState *st = data;
+    if (n_chars > 0) {
+        int count = MIN(n_chars, 64);
+        for (int i = 0; i < count; i++)
+            wf_push_input_key(&st->app->gm, st->wid, 0x08, FALSE, FALSE);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* ---------------- popup/dialog retry ---------------- */
+
+static gboolean retry_dialog_cb(gpointer data) {
+    WinRetryCtx *ctx = data;
+    WfEvent *pending = wf_map_get_u64(ctx->app->pending_dialogs, ctx->wid);
+    if (pending && !wf_map_get_u64(ctx->app->windows, ctx->wid)) {
+        WfEvent ev = *pending;
+        wf_ensure_window(ctx->app, &ev, TRUE);
+    }
+    g_free(ctx);
+    return G_SOURCE_REMOVE;
+}
+
+static void schedule_dialog_retry(App *app, guint64 wid) {
+    WinRetryCtx *ctx = g_new(WinRetryCtx, 1);
+    ctx->app = app; ctx->wid = wid;
+    g_timeout_add(100, retry_dialog_cb, ctx);
+}
+
+/* ---------------- resize configuration signals ---------------- */
+
+static void on_default_size_notify(GObject *obj, GParamSpec *pspec, gpointer data) {
+    (void)obj; (void)pspec;
+    WinState *st = data;
+    wf_on_window_configure(st);
+}
+
+/* ---------------- close / remove ---------------- */
+
+static gboolean destroy_window_idle(gpointer data) {
+    WinState *st = data;
+    wf_remove_window(st->app, st->wid, TRUE);
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean on_close_request(GtkWindow *win, gpointer data) {
+    (void)win;
+    WinState *st = data;
+    App *app = st->app;
+    guint64 wid = st->wid;
+    wf_client_log("close window %#llx", (unsigned long long)wid);
+    wf_remove_popups_for_owner(app, wid);
+    wf_app_command(app, WF_CMD_WINDOW_CLOSE, wid, 0, 0, 0, 0);
+    wf_app_command(app, WF_CMD_CAPTURE_STOP, wid, 0, 0, 0, 0);
+    /* Keep WinState alive until GTK has finished destroying the toplevel so focus-out
+     * callbacks fired during destruction cannot touch freed IM context/state. */
+    g_idle_add(destroy_window_idle, st);
+    return TRUE;
+}
+
+void wf_remove_window(App *app, guint64 wid, gboolean destroy_widget) {
+    if (wf_map_get_u64(app->popups, wid)) { wf_remove_popup(app, wid); return; }
+    wf_remove_popups_for_owner(app, wid);
+    wf_map_remove_u64(app->pending_dialogs, wid);
+    wf_map_remove_u64(app->dialog_retries, wid);
+    if (app->active_wid == wid) app->active_wid = 0;
+    WinState *st = wf_map_get_u64(app->windows, wid);
+    if (!st) return;
+    wf_map_remove_u64(app->windows, wid);
+    wf_resize_cancel_timers(st);
+    if (st->window) g_signal_handlers_disconnect_by_data(st->window, st);
+    if (st->picture) g_signal_handlers_disconnect_by_data(st->picture, st);
+    /* Destroy while WinState/IMContext are still valid: GTK emits focus-out/leave during
+     * destruction and those controllers still reference st. */
+    if (st->window && destroy_widget) gtk_window_destroy(GTK_WINDOW(st->window));
+    if (st->im) {
+        g_signal_handlers_disconnect_by_data(st->im, st);
+        gtk_im_context_reset(st->im);
+        gtk_im_context_focus_out(st->im);
+        g_clear_object(&st->im);
+    }
+    g_clear_object(&st->texture);
+    g_free(st);
+    wf_client_log("window removed %#llx", (unsigned long long)wid);
+}
+
+/* ---------------- window creation ---------------- */
+
+static gboolean on_map_cb(GtkWidget *widget, gpointer data) {
+    (void)widget;
+    WinState *st = data;
+    gtk_im_context_set_client_widget(st->im, st->picture);
+    gtk_widget_grab_focus(st->picture);
+    if (!st->im_anchor_set) {
+        st->im_anchor_set = TRUE;
+        st->im_ax = 24; st->im_ay = 64; st->im_ah = 20;
+    }
+    wf_apply_im_anchor(st, "map");
+    wf_schedule_window_size_sync(st, TRUE, 25);
+    if (st->guest_maximized) {
+        gtk_picture_set_content_fit(GTK_PICTURE(st->picture), GTK_CONTENT_FIT_FILL);
+        gtk_window_maximize(GTK_WINDOW(st->window));
+        wf_update_content_fit(st);
+    }
+    return FALSE;
+}
+
+static void on_focus_enter(GtkEventControllerFocus *c, gpointer data) {
+    (void)c;
+    WinState *st = data;
+    wf_client_log("IM focus-in %#llx", (unsigned long long)st->wid);
+    st->app->active_wid = st->wid;
+    gtk_im_context_focus_in(st->im);
+    if (!st->im_anchor_set) {
+        st->im_anchor_set = TRUE;
+        st->im_ax = 24; st->im_ay = 64; st->im_ah = 20;
+    }
+    wf_apply_im_anchor(st, "focus");
+    wf_push_input_focus(&st->app->gm, st->wid);
+}
+
+static void on_focus_leave(GtkEventControllerFocus *c, gpointer data) {
+    (void)c;
+    WinState *st = data;
+    wf_client_log("IM focus-out %#llx", (unsigned long long)st->wid);
+    if (st->app->active_wid == st->wid) st->app->active_wid = 0;
+    gtk_im_context_reset(st->im);
+    gtk_im_context_focus_out(st->im);
+    st->pressed_mask = 0;
+}
+
+/* ---------------- mouse/keyboard callbacks (forward declarations) ---------------- */
+
+static gboolean on_key_pressed(GtkEventControllerKey *c, guint keyval, guint keycode,
+                               GdkModifierType state, gpointer data);
+static gboolean on_key_released(GtkEventControllerKey *c, guint keyval, guint keycode,
+                                GdkModifierType state, gpointer data);
+static void on_motion(GtkEventControllerMotion *c, double x, double y, gpointer data);
+static void on_motion_enter(GtkEventControllerMotion *c, double x, double y, gpointer data);
+static void on_motion_leave(GtkEventControllerMotion *c, gpointer data);
+static void on_click(GtkGestureClick *gesture, int n_press, double x, double y, gpointer data);
+static void on_click_released(GtkGestureClick *gesture, int n_press, double x, double y, gpointer data);
+static gboolean on_scroll(GtkEventControllerScroll *c, double dx, double dy, gpointer data);
+
+void wf_ensure_window(App *app, const WfEvent *ev, gboolean retry) {
+    guint64 wid = ev->window_id;
+    if (wf_map_get_u64(app->windows, wid) || wf_map_get_u64(app->failed, wid)) return;
+    gboolean is_dialog = !strcmp(ev->cls, "#32770");
+    /* DWM creates a temporary "Ghost" window when an app is not responding; it has no
+     * useful content and would only create a duplicate black/unresponsive Linux window. */
+    if (!strcmp(ev->cls, "Ghost")) return;
+    guint64 parent_wid = 0;
+    gboolean has_parent = is_dialog && dialog_parent_for(app, ev, &parent_wid);
+    gboolean matches = window_matches_ev(app, ev);
+    gboolean filter = has_filter(app);
+    if (!has_parent) {
+        if (is_dialog && !matches) {
+            gint *tries_ptr = wf_map_get_u64(app->dialog_retries, wid);
+            gint tries = tries_ptr ? *tries_ptr : 0;
+            if (tries == 0 && !retry) {
+                char *title = wf_safe_str(ev->title, sizeof(ev->title));
+                wf_client_log("dialog %#llx waiting for owner window (pid=%u title='%s')",
+                              (unsigned long long)wid, ev->pid, title);
+                g_free(title);
+            }
+            WfEvent *copy = g_new(WfEvent, 1);
+            *copy = *ev;
+            wf_map_put_u64(app->pending_dialogs, wid, copy);
+            if (tries < 30) {
+                gint *nt = g_new(gint, 1);
+                *nt = tries + 1;
+                wf_map_put_u64(app->dialog_retries, wid, nt);
+                schedule_dialog_retry(app, wid);
+            }
+            return;
+        }
+        if (filter && !matches) return;
+        if (!filter && (ev->cw < 160 || ev->ch < 100)) return;
+    }
+    wf_map_remove_u64(app->pending_dialogs, wid);
+    wf_map_remove_u64(app->dialog_retries, wid);
+
+    WinState *st = g_new0(WinState, 1);
+    st->app = app;
+    st->wid = wid;
+    st->ev = *ev;
+    st->cw = ev->cw; st->ch = ev->ch;
+    st->frame_cx = ev->cx; st->frame_cy = ev->cy;
+    st->frame_client_x = ev->cx; st->frame_client_y = ev->cy;
+    st->frame_client_w = ev->cw; st->frame_client_h = ev->ch;
+    st->content_w = ev->cw + MAX(0, ev->cx) + 1;
+    st->content_h = ev->ch + MAX(0, ev->cy) + 1;
+    st->guest_maximized = (ev->flags & WF_EVTF_MAXIMIZED) != 0;
+    st->im_anchor_set = TRUE;
+    st->im_ax = 24; st->im_ay = 64; st->im_ah = 20;
+
+    GtkWidget *w = gtk_application_window_new(app->gtk_app);
+    st->window = w;
+    gtk_widget_add_css_class(w, "winferry-forward");
+    char *title = wf_safe_str(ev->title, sizeof(ev->title));
+    gtk_window_set_title(GTK_WINDOW(w), *title ? title : "WinFerry");
+    g_free(title);
+    if (has_parent) {
+        WinState *parent = wf_window_find(app, parent_wid);
+        if (parent && parent->window)
+            gtk_window_set_transient_for(GTK_WINDOW(w), GTK_WINDOW(parent->window));
+    }
+    if (app->windows_titlebar) {
+        gtk_window_set_decorated(GTK_WINDOW(w), FALSE);
+        int est_w = ev->cw + MAX(0, ev->cx) + 1;
+        int est_h = ev->ch + MAX(0, ev->cy) + 1;
+        gtk_window_set_default_size(GTK_WINDOW(w), MAX(est_w, 200), MAX(est_h, 120));
+    } else {
+        gtk_window_set_default_size(GTK_WINDOW(w), MAX(ev->cw, 200), MAX(ev->ch, 120));
+    }
+    GtkWidget *pic = gtk_picture_new();
+    st->picture = pic;
+    gtk_picture_set_can_shrink(GTK_PICTURE(pic), TRUE);
+    gtk_picture_set_content_fit(GTK_PICTURE(pic), GTK_CONTENT_FIT_FILL);
+    gtk_widget_set_hexpand(pic, TRUE);
+    gtk_widget_set_vexpand(pic, TRUE);
+    gtk_widget_set_focusable(pic, TRUE);
+    GtkWidget *overlay = gtk_overlay_new();
+    st->overlay = overlay;
+    gtk_overlay_set_child(GTK_OVERLAY(overlay), pic);
+    gtk_window_set_child(GTK_WINDOW(w), overlay);
+    gtk_window_set_focus(GTK_WINDOW(w), pic);
+    wf_map_put_u64(app->windows, wid, st);
+
+    g_signal_connect(w, "notify::default-width", G_CALLBACK(on_default_size_notify), st);
+    g_signal_connect(w, "notify::default-height", G_CALLBACK(on_default_size_notify), st);
+    g_signal_connect(w, "close-request", G_CALLBACK(on_close_request), st);
+    g_signal_connect(w, "map", G_CALLBACK(on_map_cb), st);
+
+    /* Linux input method: compose locally and send committed UTF-16 text. */
+    GtkIMContext *im = gtk_im_multicontext_new();
+    st->im = im;
+    gtk_im_context_set_client_widget(im, pic);
+    gtk_im_context_set_use_preedit(im, TRUE);
+    g_signal_connect(im, "commit", G_CALLBACK(im_commit_cb), st);
+    g_signal_connect(im, "preedit-changed", G_CALLBACK(im_preedit_changed_cb), st);
+    g_signal_connect(im, "delete-surrounding", G_CALLBACK(im_delete_cb), st);
+
+    GtkEventController *fc = gtk_event_controller_focus_new();
+    g_signal_connect(fc, "enter", G_CALLBACK(on_focus_enter), st);
+    g_signal_connect(fc, "leave", G_CALLBACK(on_focus_leave), st);
+    gtk_widget_add_controller(w, fc);
+
+    GtkEventController *kc = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(kc, GTK_PHASE_CAPTURE);
+    g_signal_connect(kc, "key-pressed", G_CALLBACK(on_key_pressed), st);
+    g_signal_connect(kc, "key-released", G_CALLBACK(on_key_released), st);
+    gtk_widget_add_controller(w, kc);
+
+    GtkEventController *mc = gtk_event_controller_motion_new();
+    g_signal_connect(mc, "motion", G_CALLBACK(on_motion), st);
+    g_signal_connect(mc, "enter", G_CALLBACK(on_motion_enter), st);
+    g_signal_connect(mc, "leave", G_CALLBACK(on_motion_leave), st);
+    gtk_widget_add_controller(pic, mc);
+
+    GtkGesture *gc = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(gc), 0);
+    g_signal_connect(gc, "pressed", G_CALLBACK(on_click), st);
+    g_signal_connect(gc, "released", G_CALLBACK(on_click_released), st);
+    gtk_widget_add_controller(pic, GTK_EVENT_CONTROLLER(gc));
+
+    GtkEventController *sc = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_VERTICAL);
+    g_signal_connect(sc, "scroll", G_CALLBACK(on_scroll), st);
+    gtk_widget_add_controller(pic, sc);
+
+    gtk_window_present(GTK_WINDOW(w));
+    wf_app_command(app, WF_CMD_CAPTURE_START, wid, 0, 0, 0, 0);
+
+    char *cls = wf_safe_str(ev->cls, sizeof(ev->cls));
+    char *ttl = wf_safe_str(ev->title, sizeof(ev->title));
+    if (has_parent)
+        wf_client_log("window add %#llx class=%s title='%s' client=%dx%d outer=%dx%d dialog-parent=%#llx",
+                      (unsigned long long)wid, cls, ttl, ev->cw, ev->ch, ev->ww, ev->wh,
+                      (unsigned long long)parent_wid);
+    else
+        wf_client_log("window add %#llx class=%s title='%s' client=%dx%d outer=%dx%d",
+                      (unsigned long long)wid, cls, ttl, ev->cw, ev->ch, ev->ww, ev->wh);
+    g_free(cls); g_free(ttl);
+
+    if (strcmp(ev->cls, "#32770") != 0) {
+        GArray *same_pid = g_array_new(FALSE, FALSE, sizeof(guint64));
+        GHashTableIter it;
+        gpointer k, v;
+        g_hash_table_iter_init(&it, app->pending_dialogs);
+        while (g_hash_table_iter_next(&it, &k, &v)) {
+            WfEvent *dev = v;
+            if (dev->pid == ev->pid) {
+                guint64 dwid = dev->window_id;
+                g_array_append_val(same_pid, dwid);
+            }
+        }
+        for (guint i = 0; i < same_pid->len; i++) {
+            guint64 dwid = g_array_index(same_pid, guint64, i);
+            WfEvent *dev = wf_map_get_u64(app->pending_dialogs, dwid);
+            if (dev && !wf_map_get_u64(app->windows, dwid)) {
+                WfEvent copy = *dev;
+                wf_ensure_window(app, &copy, TRUE);
+            }
+        }
+        g_array_free(same_pid, TRUE);
+    }
+}
+
+void wf_handle_window_update(App *app, const WfEvent *ev) {
+    guint64 wid = ev->window_id;
+    WfEvent *pending = wf_map_get_u64(app->pending_dialogs, wid);
+    if (pending) *pending = *ev;
+    WinState *st = wf_window_find(app, wid);
+    if (!st) { wf_ensure_window(app, ev, FALSE); return; }
+    st->ev = *ev;
+    int old_cw = st->cw, old_ch = st->ch;
+    int old_content_w = st->content_w, old_content_h = st->content_h;
+    st->cw = ev->cw;
+    st->ch = ev->ch;
+    gboolean minimized = (ev->flags & WF_EVTF_MINIMIZED) != 0;
+    if (app->windows_titlebar) {
+        if (minimized && !st->guest_minimized) {
+            st->guest_minimized = TRUE;
+            wf_client_log("guest minimized %#llx -> minimizing Linux window", (unsigned long long)wid);
+            gtk_window_minimize(GTK_WINDOW(st->window));
+        } else if (!minimized) {
+            st->guest_minimized = FALSE;
+        }
+    }
+    gboolean maximized = (ev->flags & WF_EVTF_MAXIMIZED) != 0;
+    if (maximized != st->guest_maximized) wf_set_guest_maximized(st, maximized);
+    if (app->windows_titlebar) {
+        st->frame_cx = ev->cx; st->frame_cy = ev->cy;
+        st->frame_client_x = ev->cx; st->frame_client_y = ev->cy;
+        st->frame_client_w = st->cw; st->frame_client_h = st->ch;
+        st->content_w = st->cw + MAX(0, ev->cx) + 1;
+        st->content_h = st->ch + MAX(0, ev->cy) + 1;
+    }
+    char *title = wf_safe_str(ev->title, sizeof(ev->title));
+    const char *cur = gtk_window_get_title(GTK_WINDOW(st->window));
+    if (g_strcmp0(title, cur) != 0) gtk_window_set_title(GTK_WINDOW(st->window), *title ? title : "WinFerry");
+    g_free(title);
+    wf_map_remove_u64(app->failed, wid);
+    if (old_cw != st->cw || old_ch != st->ch)
+        wf_client_log("guest client %#llx: %dx%d -> %dx%d", (unsigned long long)wid,
+                      old_cw, old_ch, st->cw, st->ch);
+    if (old_cw != st->cw || old_ch != st->ch || old_content_w != st->content_w || old_content_h != st->content_h) {
+        if (st->guest_maximized) wf_update_content_fit(st);
+        wf_apply_im_anchor(st, "resize");
+        wf_win_geometry_changed(st, "event");
+    }
+    wf_update_im_anchor_from_event(st, ev);
+}
+
+/* ---------------- input ---------------- */
+
+void wf_app_send_text(App *app, guint64 wid, const char *utf8) {
+    wf_push_input_text(&app->gm, wid, utf8);
+}
+
+static int map_button(guint button) {
+    if (button == GDK_BUTTON_PRIMARY) return 1;
+    if (button == GDK_BUTTON_SECONDARY) return 2;
+    if (button == GDK_BUTTON_MIDDLE) return 3;
+    return 0;
+}
+
+static gboolean window_to_guest_mouse(WinState *st, double x, double y, int *gx, int *gy) {
+    int pw = gtk_widget_get_width(st->picture), ph = gtk_widget_get_height(st->picture);
+    if (pw <= 0 || ph <= 0) return FALSE;
+    if (st->app->windows_titlebar) {
+        int dw = st->content_w ? st->content_w : st->frame_w;
+        int dh = st->content_h ? st->content_h : st->frame_h;
+        if (dw <= 0 || dh <= 0) return FALSE;
+        double fx = x * dw / pw, fy = y * dh / ph;
+        if (fx < 0 || fy < 0 || fx >= dw || fy >= dh) return FALSE;
+        *gx = (int)lround(fx) - st->frame_cx;
+        *gy = (int)lround(fy) - st->frame_cy;
+        return TRUE;
+    }
+    int tx = (int)(x * st->cw / pw), ty = (int)(y * st->ch / ph);
+    if (tx < 0 || ty < 0 || tx >= st->cw || ty >= st->ch) return FALSE;
+    *gx = tx; *gy = ty;
+    return TRUE;
+}
+
+static const char *edge_cursor_name(GdkSurfaceEdge edge) {
+    switch (edge) {
+    case GDK_SURFACE_EDGE_NORTH: case GDK_SURFACE_EDGE_SOUTH: return "ns-resize";
+    case GDK_SURFACE_EDGE_WEST: case GDK_SURFACE_EDGE_EAST: return "ew-resize";
+    case GDK_SURFACE_EDGE_NORTH_WEST: case GDK_SURFACE_EDGE_SOUTH_EAST: return "nwse-resize";
+    case GDK_SURFACE_EDGE_NORTH_EAST: case GDK_SURFACE_EDGE_SOUTH_WEST: return "nesw-resize";
+    default: return NULL;
+    }
+}
+
+static void set_picture_cursor(WinState *st, const char *name) {
+    if (st->cursor_name == name || (st->cursor_name && name && !strcmp(st->cursor_name, name))) return;
+    st->cursor_name = name;
+    gtk_widget_set_cursor_from_name(st->picture, name);
+    if (g_getenv("WF_CURSOR_DEBUG"))
+        wf_client_log("cursor %#llx -> %s", (unsigned long long)st->wid, name ? name : "default");
+}
+
+static gboolean edge_at(WinState *st, double x, double y, GdkSurfaceEdge *out) {
+    int pw = gtk_widget_get_width(st->picture), ph = gtk_widget_get_height(st->picture);
+    if (pw <= 0 || ph <= 0) return FALSE;
+    const double g = 6.0;
+    gboolean west = x <= g, east = x >= pw - g, north = y <= g, south = y >= ph - g;
+    if (north && west) *out = GDK_SURFACE_EDGE_NORTH_WEST;
+    else if (north && east) *out = GDK_SURFACE_EDGE_NORTH_EAST;
+    else if (south && west) *out = GDK_SURFACE_EDGE_SOUTH_WEST;
+    else if (south && east) *out = GDK_SURFACE_EDGE_SOUTH_EAST;
+    else if (north) *out = GDK_SURFACE_EDGE_NORTH;
+    else if (south) *out = GDK_SURFACE_EDGE_SOUTH;
+    else if (west) *out = GDK_SURFACE_EDGE_WEST;
+    else if (east) *out = GDK_SURFACE_EDGE_EAST;
+    else return FALSE;
+    return TRUE;
+}
+
+static void update_hover_cursor(WinState *st, double x, double y) {
+    if (!st->app->windows_titlebar || st->host_dragging) return;
+    GdkSurfaceEdge edge;
+    set_picture_cursor(st, edge_at(st, x, y, &edge) ? edge_cursor_name(edge) : NULL);
+}
+
+static gboolean drag_timeout_cb(gpointer data) {
+    WinState *st = data;
+    st->drag_timeout = 0;
+    wf_clear_host_drag(st);
+    return G_SOURCE_REMOVE;
+}
+
+static void begin_host_drag(WinState *st) {
+    st->host_dragging = TRUE;
+    st->last_host_interaction_us = g_get_monotonic_time();
+    st->host_align_active = FALSE;
+    st->host_align_attempts = 0;
+    st->pending_active = FALSE;
+    gtk_picture_set_content_fit(GTK_PICTURE(st->picture), GTK_CONTENT_FIT_FILL);
+    if (st->settle_timeout) { g_source_remove(st->settle_timeout); st->settle_timeout = 0; }
+    if (st->drag_timeout) { g_source_remove(st->drag_timeout); st->drag_timeout = 0; }
+    st->drag_timeout = g_timeout_add(260, drag_timeout_cb, st);
+}
+
+static gboolean try_host_drag_or_resize(GtkGestureClick *gesture, WinState *st, double x, double y) {
+    if (!st->app->windows_titlebar || st->host_dragging) return FALSE;
+    int pw = gtk_widget_get_width(st->picture), ph = gtk_widget_get_height(st->picture);
+    if (pw <= 0 || ph <= 0) return FALSE;
+    GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(st->window));
+    if (!surface) return FALSE;
+    GdkDevice *dev = gtk_event_controller_get_current_event_device(GTK_EVENT_CONTROLLER(gesture));
+    if (!dev) {
+        GdkSeat *seat = gdk_display_get_default_seat(gtk_widget_get_display(st->window));
+        if (seat) dev = gdk_seat_get_pointer(seat);
+    }
+    if (!dev) return FALSE;
+    guint32 ts = gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(gesture));
+    GdkSurfaceEdge edge;
+    if (!edge_at(st, x, y, &edge)) {
+        int dw = st->content_w ? st->content_w : st->frame_w;
+        int dh = st->content_h ? st->content_h : st->frame_h;
+        if (dw <= 0 || dh <= 0) return FALSE;
+        double fx = x * dw / pw, fy = y * dh / ph;
+        double scale = (st->ev.dpi ? st->ev.dpi : 96) / 96.0;
+        double title_h = MAX(20.0, round(32 * scale));
+        double caption_w = round(138 * scale);
+        if (fy < title_h && fx < st->content_w - caption_w) {
+            gdk_toplevel_begin_move(GDK_TOPLEVEL(surface), dev, 1, x, y, ts);
+            wf_client_log("host begin_move %#llx at (%.0f,%.0f) t=%u",
+                          (unsigned long long)st->wid, x, y, ts);
+            begin_host_drag(st);
+            return TRUE;
+        }
+        return FALSE;
+    }
+    gdk_toplevel_begin_resize(GDK_TOPLEVEL(surface), edge, dev, 1, x, y, ts);
+    wf_client_log("host begin_resize %#llx edge=%s at (%.0f,%.0f) t=%u",
+                  (unsigned long long)st->wid, edge_cursor_name(edge) ? edge_cursor_name(edge) : "?",
+                  x, y, ts);
+    begin_host_drag(st);
+    return TRUE;
+}
+
+static void on_click(GtkGestureClick *gesture, int n_press, double x, double y, gpointer data) {
+    WinState *st = data;
+    st->last_click_x = x; st->last_click_y = y;
+    if (st->host_dragging) { wf_clear_host_drag(st); return; }
+    int b = map_button(gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(gesture)));
+    if (!b) return;
+    if (st->app->windows_titlebar && b == 1 && n_press == 1) {
+        if (try_host_drag_or_resize(gesture, st, x, y)) return;
+    }
+    int gx, gy;
+    if (window_to_guest_mouse(st, x, y, &gx, &gy)) {
+        wf_push_input_mouse_move(&st->app->gm, st->wid, gx, gy);
+        if (b == 1) {
+            int cx = CLAMP(gx, 0, MAX(0, st->cw - 1));
+            int cy = CLAMP(gy, 0, MAX(0, st->ch - 1));
+            wf_set_im_anchor(st, cx, cy, 20, "click");
+        }
+    } else if (b == 1) {
+        int pw = gtk_widget_get_width(st->picture), ph = gtk_widget_get_height(st->picture);
+        int gx2 = pw > 0 ? (int)lround(x * st->cw / pw) : (int)x;
+        int gy2 = ph > 0 ? (int)lround(y * st->ch / ph) : (int)y;
+        wf_set_im_anchor(st, gx2, gy2, 20, "click");
+    }
+    wf_push_input_mouse_button(&st->app->gm, st->wid, b, TRUE);
+    st->pressed_mask |= 1u << (b - 1);
+}
+
+static void on_click_released(GtkGestureClick *gesture, int n_press, double x, double y, gpointer data) {
+    (void)n_press;
+    WinState *st = data;
+    if (st->host_dragging) { wf_clear_host_drag(st); return; }
+    int b = map_button(gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(gesture)));
+    if (!b) {
+        for (int i = 1; i <= 3; i++)
+            if (st->pressed_mask == (1u << (i - 1))) { b = i; break; }
+    }
+    if (!b) return;
+    int gx, gy;
+    if (window_to_guest_mouse(st, x, y, &gx, &gy))
+        wf_push_input_mouse_move(&st->app->gm, st->wid, gx, gy);
+    if (st->pressed_mask & (1u << (b - 1))) {
+        wf_push_input_mouse_button(&st->app->gm, st->wid, b, FALSE);
+        st->pressed_mask &= ~(1u << (b - 1));
+    }
+}
+
+static void on_motion(GtkEventControllerMotion *c, double x, double y, gpointer data) {
+    (void)c;
+    WinState *st = data;
+    if (st->host_dragging) return;
+    update_hover_cursor(st, x, y);
+    int gx, gy;
+    if (window_to_guest_mouse(st, x, y, &gx, &gy))
+        wf_push_input_mouse_move(&st->app->gm, st->wid, gx, gy);
+}
+
+static void on_motion_enter(GtkEventControllerMotion *c, double x, double y, gpointer data) {
+    (void)c;
+    update_hover_cursor(data, x, y);
+}
+
+static void on_motion_leave(GtkEventControllerMotion *c, gpointer data) {
+    (void)c;
+    WinState *st = data;
+    if (st->app->windows_titlebar && !st->host_dragging) set_picture_cursor(st, NULL);
+}
+
+static gboolean on_scroll(GtkEventControllerScroll *c, double dx, double dy, gpointer data) {
+    (void)c; (void)dx;
+    WinState *st = data;
+    wf_push_input_mouse_wheel(&st->app->gm, st->wid, (int)(-dy * 120.0));
+    return TRUE;
+}
+
+static WfInputEvent input_key(uint64_t wid, uint32_t vk, gboolean keyup, gboolean extended) {
+    return wf_input_make(WF_INPUT_KEY, (keyup ? WF_INPUTF_KEYUP : 0) | (extended ? WF_INPUTF_EXTENDED : 0),
+                         wid, (int32_t)vk, 0, 0, 0);
+}
+
+static void send_key_event(App *app, guint64 wid, uint32_t vk, gboolean keyup, gboolean extended) {
+    WfInputEvent ev = input_key(wid, vk, keyup, extended);
+    wf_push_input(&app->gm, &ev);
+}
+
+static void send_key_press_pair(App *app, guint64 wid, uint32_t vk, gboolean extended) {
+    send_key_event(app, wid, vk, FALSE, extended);
+    send_key_event(app, wid, vk, TRUE, extended);
+}
+
+static gboolean key_special(guint keyval, uint32_t *vk, gboolean *ext) {
+    struct { guint kv; uint32_t vk; gboolean ext; } table[] = {
+        { GDK_KEY_BackSpace, 0x08, FALSE }, { GDK_KEY_Tab, 0x09, FALSE },
+        { GDK_KEY_Return, 0x0D, FALSE }, { GDK_KEY_KP_Enter, 0x0D, FALSE },
+        { GDK_KEY_Escape, 0x1B, FALSE }, { GDK_KEY_Delete, 0x2E, TRUE },
+        { GDK_KEY_Home, 0x24, TRUE }, { GDK_KEY_End, 0x23, TRUE },
+        { GDK_KEY_Page_Up, 0x21, TRUE }, { GDK_KEY_Page_Down, 0x22, TRUE },
+        { GDK_KEY_Up, 0x26, TRUE }, { GDK_KEY_Down, 0x28, TRUE },
+        { GDK_KEY_Left, 0x25, TRUE }, { GDK_KEY_Right, 0x27, TRUE },
+        { GDK_KEY_Insert, 0x2D, TRUE },
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(table); i++) {
+        if (keyval == table[i].kv) { *vk = table[i].vk; *ext = table[i].ext; return TRUE; }
+    }
+    return FALSE;
+}
+
+static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval, guint keycode,
+                               GdkModifierType state, gpointer data) {
+    WinState *st = data;
+    App *app = st->app;
+    gboolean ctrl = (state & GDK_CONTROL_MASK) != 0;
+    gboolean alt = (state & GDK_ALT_MASK) != 0;
+    gboolean shift = (state & GDK_SHIFT_MASK) != 0;
+    uint32_t sk_vk = 0;
+    gboolean sk_ext = FALSE;
+    gboolean is_special = key_special(keyval, &sk_vk, &sk_ext);
+    gboolean is_func = keyval >= GDK_KEY_F1 && keyval <= GDK_KEY_F12;
+
+    /* Let the host IME handle composition/shortcuts unless a real modifier shortcut or
+     * Shift+navigation combination belongs to the focused Windows control. */
+    char *preedit = NULL;
+    PangoAttrList *attrs = NULL;
+    int cursor = 0;
+    gtk_im_context_get_preedit_string(st->im, &preedit, &attrs, &cursor);
+    gboolean have_preedit = preedit && *preedit;
+    g_free(preedit);
+    if (attrs) pango_attr_list_unref(attrs);
+    gboolean bypass_im = !have_preedit && (ctrl || alt || (shift && (is_special || is_func)));
+    if (!bypass_im) {
+        GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(st->window));
+        GdkDevice *dev = gtk_event_controller_get_current_event_device(GTK_EVENT_CONTROLLER(controller));
+        if (!dev) {
+            GdkSeat *seat = gdk_display_get_default_seat(gtk_widget_get_display(st->window));
+            if (seat) dev = gdk_seat_get_keyboard(seat);
+        }
+        guint32 tm = gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(controller));
+        if (gtk_im_context_filter_key(st->im, TRUE, surface, dev, tm, keycode, state, 0))
+            return TRUE;
+    }
+
+    uint32_t mods[3];
+    guint nmods = 0;
+    if (ctrl) mods[nmods++] = 0x11;
+    if (alt) mods[nmods++] = 0x12;
+    if (shift) mods[nmods++] = 0x10;
+
+    if (is_special || is_func) {
+        uint32_t vk = is_special ? sk_vk : (uint32_t)(0x70 + (keyval - GDK_KEY_F1));
+        gboolean ext = is_special ? sk_ext : FALSE;
+        for (guint i = 0; i < nmods; i++) send_key_event(app, st->wid, mods[i], FALSE, FALSE);
+        send_key_press_pair(app, st->wid, vk, ext);
+        for (guint i = nmods; i > 0; i--) send_key_event(app, st->wid, mods[i - 1], TRUE, FALSE);
+        return TRUE;
+    }
+    if (ctrl || alt) {
+        gunichar uni = gdk_keyval_to_unicode(keyval);
+        uint32_t vk = 0;
+        if (uni >= 0x20 && uni < 0x7f) {
+            char ch = g_ascii_toupper((char)uni);
+            if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) vk = (uint32_t)ch;
+            else if (shift) {
+                const char *syms = ")!@#$%^&*(";
+                const char *pos = strchr(syms, ch);
+                if (pos) vk = (uint32_t)('0' + (pos - syms));
+            }
+        }
+        if (vk) {
+            for (guint i = 0; i < nmods; i++) send_key_event(app, st->wid, mods[i], FALSE, FALSE);
+            send_key_press_pair(app, st->wid, vk, FALSE);
+            for (guint i = nmods; i > 0; i--) send_key_event(app, st->wid, mods[i - 1], TRUE, FALSE);
+            return TRUE;
+        }
+        return FALSE;
+    }
+    if (state & (GDK_SUPER_MASK | GDK_META_MASK)) return FALSE;
+    gunichar uni = gdk_keyval_to_unicode(keyval);
+    if (uni >= 0x20 && uni != 0x7f) {
+        char utf8[8];
+        int n = g_unichar_to_utf8(uni, utf8);
+        utf8[n] = 0;
+        wf_app_send_text(app, st->wid, utf8);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static gboolean on_key_released(GtkEventControllerKey *controller, guint keyval, guint keycode,
+                                GdkModifierType state, gpointer data) {
+    (void)keyval;
+    WinState *st = data;
+    GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(st->window));
+    GdkDevice *dev = gtk_event_controller_get_current_event_device(GTK_EVENT_CONTROLLER(controller));
+    if (!dev) {
+        GdkSeat *seat = gdk_display_get_default_seat(gtk_widget_get_display(st->window));
+        if (seat) dev = gdk_seat_get_keyboard(seat);
+    }
+    guint32 tm = gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(controller));
+    gtk_im_context_filter_key(st->im, FALSE, surface, dev, tm, keycode, state, 0);
+    return FALSE;
+}
