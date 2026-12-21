@@ -210,24 +210,36 @@ void wf_on_frame(App *app, const WfFrameDesc *d, guint8 *payload) {
     uint64_t wid = st->wid;
     int w = (int)d->width, h = (int)d->height;
     if (w <= 0 || h <= 0) return;
-    /* Frames are pixels only: logical window geometry is driven by WfEvent updates.
-     * A frame may still carry the previous WGC texture size while the descriptor was filled
-     * with the new client rect (or vice versa) during a live resize; mixing that into
-     * st->cw/ch corrupted acknowledgements and made the host chase stale sizes. Skip any
-     * inconsistent frame; the next consistent frame renders. */
-    int cx = d->cx, cy = d->cy, cw = d->cw, ch = d->ch;
-    if (cx < 0 || cy < 0 || cw <= 0 || ch <= 0 || cx + cw > w || cy + ch > h) return;
-
+    /* WGC's outer-sized texture holds the visible window frame at top-left (0,0) and may pad
+     * the right/bottom with black; descriptor cx/cy are client offsets inside that visible
+     * frame. Titlebar mode crops (vis_x,vis_y,content_w,content_h); default mode crops
+     * (def_x,def_y,def_w,def_h) = Windows menu bar + client (no Windows titlebar). Validate before
+     * rendering so a transient old-size texture during live resize is skipped. */
     int crop_x, crop_y, out_w, out_h;
     if (app->windows_titlebar) {
-        int vis_w = d->content_w ? (int)d->content_w : w;
-        int vis_h = d->content_h ? (int)d->content_h : h;
-        if (vis_w <= 0 || vis_h <= 0 || vis_w > w || vis_h > h) return;
-        crop_x = 0; crop_y = 0; out_w = vis_w; out_h = vis_h;
+        crop_x = d->vis_x; crop_y = d->vis_y;
+        out_w = d->content_w ? (int)d->content_w : w;
+        out_h = d->content_h ? (int)d->content_h : h;
+        if (crop_x < 0 || crop_y < 0 || out_w <= 0 || out_h <= 0 ||
+            crop_x + out_w > w || crop_y + out_h > h) return;
     } else {
-        crop_x = cx; crop_y = cy; out_w = cw; out_h = ch;
+        if (d->def_w > 0 && d->def_h > 0) {
+            crop_x = d->def_x; crop_y = d->def_y;
+            out_w = d->def_w; out_h = d->def_h;
+        } else {
+            crop_x = d->cx; crop_y = d->cy;
+            out_w = d->cw; out_h = d->ch;
+        }
+        if (crop_x < 0 || crop_y < 0 || out_w <= 0 || out_h <= 0 ||
+            crop_x + out_w > w || crop_y + out_h > h) return;
     }
     st->frame_w = w; st->frame_h = h;
+    st->frame_disp_x = d->tex_x + (crop_x - d->vis_x);
+    st->frame_disp_y = d->tex_y + (crop_y - d->vis_y);
+    st->frame_disp_w = out_w;
+    st->frame_disp_h = out_h;
+    st->frame_client_ox = d->tex_x + d->cx;
+    st->frame_client_oy = d->tex_y + d->cy;
 
     size_t src_stride = (size_t)w * 4;
     size_t dst_stride = (size_t)out_w * 4;
@@ -243,10 +255,10 @@ void wf_on_frame(App *app, const WfFrameDesc *d, guint8 *payload) {
     if (!tex) { wf_client_log("texture error %#llx out=%dx%d", (unsigned long long)wid, out_w, out_h); return; }
     g_clear_object(&st->texture);
     st->texture = tex;
-    gtk_picture_set_paintable(GTK_PICTURE(st->picture), GDK_PAINTABLE(tex));
+    wf_view_set_texture(st->picture, tex);
     st->frames++;
     st->bytes += d->data_len;
-    if (st->guest_maximized) wf_update_content_fit(st); /* adapt fit once host maximize allocation lands */
+    wf_update_content_fit(st); /* sync expected guest size + fit for this new frame */
 }
 
 /* ---------------- main poll tick ---------------- */

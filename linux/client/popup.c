@@ -248,14 +248,15 @@ void wf_on_popup_frame(Popup *pop, const WfFrameDesc *d, const guint8 *payload) 
     if (!ost) return;
     int w = (int)d->width, h = (int)d->height;
     int cx = d->cx, cy = d->cy, cw = d->cw, ch = d->ch;
-    if (cx < 0 || cy < 0 || cw <= 0 || ch <= 0 || cx + cw > w || cy + ch > h) return;
+    int csx = d->vis_x + cx, csy = d->vis_y + cy;
+    if (csx < 0 || csy < 0 || cw <= 0 || ch <= 0 || csx + cw > w || csy + ch > h) return;
     size_t out_size = (size_t)cw * (size_t)ch * 4;
     guint8 *out = g_malloc(out_size);
     const guint8 *src = payload;
     size_t src_stride = (size_t)w * 4;
     size_t dst_stride = (size_t)cw * 4;
     for (int y = 0; y < ch; y++)
-        memcpy(out + (size_t)y * dst_stride, src + (size_t)(cy + y) * src_stride + (size_t)cx * 4, dst_stride);
+        memcpy(out + (size_t)y * dst_stride, src + (size_t)(csy + y) * src_stride + (size_t)csx * 4, dst_stride);
     GBytes *bytes = g_bytes_new_take(out, out_size);
     GdkTexture *tex = gdk_memory_texture_new(cw, ch, GDK_MEMORY_B8G8R8A8, bytes, (int)dst_stride);
     g_bytes_unref(bytes);
@@ -265,30 +266,33 @@ void wf_on_popup_frame(Popup *pop, const WfFrameDesc *d, const guint8 *payload) 
     gtk_picture_set_paintable(GTK_PICTURE(pop->picture), GDK_PAINTABLE(tex));
     pop->frames++;
 
-    const WfEvent *pev = &pop->ev;
-    double ox = pev->wx, oy = pev->wy, ow = pev->ww;
-    double p_vis_w = d->content_w ? (double)d->content_w : ow;
-    double popup_fb_x = ox + MAX(0, (int)((ow - p_vis_w) / 2.0));
-    double popup_fb_y = oy;
-    double popup_client_x = popup_fb_x + cx;
-    double popup_client_y = popup_fb_y + cy;
+    /* tex_x/tex_y are the visible-frame origin in guest screen coordinates and descriptor
+     * cx/cy are client offsets relative to that frame; add them to get the popup's client
+     * origin in guest screen coordinates for both WGC and GDI fallback captures. */
+    int popup_client_x = d->tex_x + cx;
+    int popup_client_y = d->tex_y + cy;
 
-    const WfEvent *oev = &ost->ev;
-    double orx = oev->wx, ory = oev->wy, orw = oev->ww, orh = oev->wh;
-    double o_vis_w = ost->content_w ? (double)ost->content_w : orw;
-    double o_fb_x = orx + MAX(0, (int)((orw - o_vis_w) / 2.0));
-    double o_fb_y = ory;
-    double disp_x, disp_y, disp_w, disp_h;
-    if (app->windows_titlebar) {
-        disp_x = o_fb_x; disp_y = o_fb_y;
-        disp_w = ost->content_w ? (double)ost->content_w : orw;
-        disp_h = ost->content_h ? (double)ost->content_h : orh;
+    int disp_x, disp_y, disp_w, disp_h;
+    if (ost->frame_disp_w > 0 && ost->frame_disp_h > 0) {
+        disp_x = ost->frame_disp_x; disp_y = ost->frame_disp_y;
+        disp_w = ost->frame_disp_w; disp_h = ost->frame_disp_h;
     } else {
-        disp_x = o_fb_x + ost->frame_cx;
-        disp_y = o_fb_y + ost->frame_cy;
-        disp_w = ost->cw;
-        disp_h = ost->ch;
+        const WfEvent *oev = &ost->ev;
+        if (app->windows_titlebar) {
+            disp_x = oev->wx; disp_y = oev->wy;
+            disp_w = ost->content_w ? ost->content_w : oev->ww;
+            disp_h = ost->content_h ? ost->content_h : oev->wh;
+        } else {
+            disp_x = oev->wx + oev->cx;
+            disp_y = oev->wy + oev->cy - MAX(0, oev->menu_h);
+            disp_w = ost->cw;
+            disp_h = ost->ch + MAX(0, oev->menu_h);
+        }
     }
+    int owner_client_x = (ost->frame_disp_w > 0) ? ost->frame_client_ox
+                                                 : ost->ev.wx + ost->ev.cx;
+    int owner_client_y = (ost->frame_disp_w > 0) ? ost->frame_client_oy
+                                                 : ost->ev.wy + ost->ev.cy;
     int pw = gtk_widget_get_width(ost->picture), ph = gtk_widget_get_height(ost->picture);
     if (pw <= 0 || ph <= 0 || disp_w <= 0 || disp_h <= 0) return;
     double sx = pw / disp_w, sy = ph / disp_h;
@@ -298,8 +302,8 @@ void wf_on_popup_frame(Popup *pop, const WfFrameDesc *d, const guint8 *payload) 
     int hy = (int)lround((popup_client_y - disp_y) * sy);
     pop->sx = sx; pop->sy = sy;
     pop->popup_cx = popup_client_x; pop->popup_cy = popup_client_y;
-    pop->owner_cx = o_fb_x + ost->frame_cx;
-    pop->owner_cy = o_fb_y + ost->frame_cy;
+    pop->owner_cx = owner_client_x;
+    pop->owner_cy = owner_client_y;
     gtk_widget_set_size_request(pop->picture, host_w, host_h);
     GdkRectangle rect;
     rect.x = hx + host_w / 2;

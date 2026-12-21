@@ -65,6 +65,8 @@ WF_CMD_WINDOW_CLOSE = 3
 WF_CMD_WINDOW_MINIMIZE = 4
 WF_CMD_WINDOW_FOCUS = 5
 WF_CMD_WINDOW_SET_RECT = 6
+WF_CMD_WINDOW_RESTORE = 8
+WF_CMD_WINDOW_MAXIMIZE = 9
 WF_CMD_HELLO = 7
 
 WF_INPUT_KEY = 1
@@ -84,7 +86,7 @@ WF_FMT_BGRA8 = 1
 EVT_FMT = struct.Struct('<IIQII8iI4i184s52s8s')
 CMD_FMT = struct.Struct('<IIQiiii8I')
 INPUT_FMT = struct.Struct('<IIQiiii4I')
-FRAME_FMT = struct.Struct('<IIQIIIIIII8iQ44s')
+FRAME_FMT = struct.Struct('<IIQIIIIIII8iQiiii4i12s')
 assert EVT_FMT.size == WF_EVT_SIZE, EVT_FMT.size
 assert CMD_FMT.size == WF_CMD_SIZE, CMD_FMT.size
 assert INPUT_FMT.size == WF_INPUT_SIZE, INPUT_FMT.size
@@ -135,19 +137,25 @@ def pack_input_text(window_id, text: str):
 
 
 def pack_frame_desc(type_, fmt, window_id, seq, width, height, content_w, content_h,
-                    data_off, data_len, rect, client, timestamp_ms):
+                    data_off, data_len, rect, client, timestamp_ms, vis_x=0, vis_y=0, tex_x=0, tex_y=0,
+                    def_rect=None):
+    if def_rect is None:
+        def_rect = client
     return FRAME_FMT.pack(type_, fmt, window_id, seq, width, height, content_w, content_h,
                           data_off, data_len,
                           rect[0], rect[1], rect[2], rect[3],
                           client[0], client[1], client[2], client[3],
-                          timestamp_ms, b'\0' * 44)
+                          timestamp_ms, vis_x, vis_y, tex_x, tex_y,
+                          def_rect[0], def_rect[1], def_rect[2], def_rect[3], b'\0' * 12)
 
 
 def unpack_frame_desc(data):
     v = FRAME_FMT.unpack(data)
     return dict(type=v[0], fmt=v[1], window_id=v[2], seq=v[3], width=v[4], height=v[5],
                 content_w=v[6], content_h=v[7], data_off=v[8], data_len=v[9],
-                rect=v[10:14], client=v[14:18], timestamp_ms=v[18])
+                rect=v[10:14], client=v[14:18], timestamp_ms=v[18],
+                vis_x=v[19], vis_y=v[20], tex_x=v[21], tex_y=v[22],
+                def_rect=v[23:27])
 
 
 # q35 guest RAM layout for this VM (12 GiB total): 2 GiB below the 4 GiB PCI MMIO hole and

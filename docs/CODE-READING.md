@@ -506,7 +506,7 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
 #### `on_activate()`
 
 - `g_application_hold()`：客户端没有主窗口时也要保持应用运行，否则 GtkApplication 会退出。
-- 安装 CSS（`WF_POPUP_CSS`）：让 `popover.winferry-menu` 背景透明、无边框阴影，窗口背景黑色。
+- 安装 CSS（`WF_POPUP_CSS`）：让 `popover.winferry-menu` 及其 `contents`、`picture` 背景透明、无边框/阴影，并把 `border-radius` 设为 0（避免 Ubuntu/Adwaita 默认圆角裁切 Windows 弹出菜单，保持和 Windows 一样的直角）；同时把 `window.winferry-forward(.csd/.solid-csd)` 的 `box-shadow/border-radius/margin/padding/border` 全部清零（否则 Wayland 下 GTK/Yaru 的 CSD 阴影会预留顶部约 8px 的 margin，黑色窗口背景露出来就是 Windows 原生标题栏全屏时顶部的黑边），窗口背景黑色。
 - 发 `WF_CMD_HELLO`，打印 `winferry-client ready (GTK backend=... display=...)`。
 - `wf_clipboard_init(app)`：连接 `GdkClipboard::changed` 并读一次当前宿主剪贴板。
 - 若 `--match-file` 则强制重载一次匹配词。
@@ -545,14 +545,14 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
 #### `wf_on_frame(app, d, payload)`
 
 1. 如果是 popup 帧，转给 `wf_on_popup_frame`。
-2. 查找 `WinState`；读取 `d->width/height` 和 `cx/cy/cw/ch`，无效时用 `st->ev` 的客户区兜底，再无效则整帧当客户区。
-3. 保存旧 `cw/ch` 和旧 `content_w/h` 用于判断 `geom_changed`。
-4. 更新 `frame_w/h/frame_cx/cy/frame_client_*` 以及 `st->cw/ch`。
-5. 计算裁剪区域：
-   - `--windows-titlebar`：`vis_w = d->content_w ?: w`，限制在 `[1,w]`，裁剪 `(0,0,vis_w,vis_h)`，更新 `content_w/h`；
-   - 默认：裁剪 `(cx,cy,cw,ch)`。
-6. 逐行 `memcpy` 拼出连续的 `out_w*out_h*4` BGRA 字节数组，`g_bytes_new_take()` 接管内存，`gdk_memory_texture_new(..., GDK_MEMORY_B8G8R8A8, bytes, out_w*4)` 创建纹理；`g_clear_object(&st->texture)` 释放旧纹理，保存新纹理并 `gtk_picture_set_paintable()`。
-7. 增量帧数/字节数。**重要**：帧只提供像素，不再用帧描述符里的 `cw/ch/content_w/h` 改动 `WinState` 的逻辑几何；实时缩放时 WGC 纹理尺寸和描述符客户区矩形可能短暂错配/滞后，之前把它们写回几何会污染尺寸确认并造成宿主窗口反向跳动。现在任何尺寸/位置/最大化变化都以 `WfEvent`（代理在 `SetWindowPos` 后立即推送的 `WINDOW_UPDATE` + watcher 事件）为准，帧若与自身 `width/height` 不一致直接跳过，等待下一帧。
+2. 查找 `WinState`；读取纹理 `w=d->width, h=d->height`，无效则忽略。
+3. 计算裁剪区域并先做边界校验（越界说明这是实时缩放中旧尺寸纹理/新描述符的短暂错配，直接跳过等下一帧）：
+   - `--windows-titlebar`：裁剪 `(vis_x, vis_y, content_w, content_h)`，即纹理中不透明可见内容（由 agent 扫描 alpha 包围盒得到，自动适配普通/最大化窗口不同的 DWM 内缩，因此最大化顶部不会再带黑边）；
+   - 默认（Linux 原生标题栏）：裁剪 `(def_x, def_y, def_w, def_h)`，即保留 Windows 菜单栏和客户区、去掉 Windows 标题栏（不会残留 Windows 标题栏，同时菜单栏文字/按钮仍在 Linux 标题栏下方）。
+4. 更新 `frame_w/h`；记录最新帧对应的显示区域 `frame_disp_x/y/w/h = tex_x + crop_x, tex_y + crop_y, out_w, out_h` 和客户区屏幕原点 `frame_client_ox/oy = tex_x + cx, tex_y + cy`，供弹出菜单和 IME 使用。
+5. 逐行 `memcpy` 拼出连续的 `out_w*out_h*4` BGRA 字节数组，`g_bytes_new_take()` 接管内存，`gdk_memory_texture_new(..., GDK_MEMORY_B8G8R8A8, bytes, out_w*4)` 创建纹理；`g_clear_object(&st->texture)` 释放旧纹理，保存新纹理并 `gtk_picture_set_paintable()`。
+6. 增量帧数/字节数；若处于 guest 最大化状态，调用 `wf_update_content_fit(st)` 按宽高比选择 `FILL/CONTAIN`。
+7. **重要**：帧只提供像素，不用帧描述符改动 `WinState` 的逻辑几何；实时缩放时 WGC 纹理尺寸和描述符客户区矩形可能短暂错配/滞后，写回几何会污染尺寸确认并造成宿主窗口反向跳动。任何尺寸/位置/最大化变化都以 `WfEvent`（代理在 `SetWindowPos` 后立即推送的 `WINDOW_UPDATE` + watcher 事件）为准。
 
 #### 剪贴板
 
@@ -576,10 +576,12 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
    - 加 CSS 类 `winferry-forward`；
    - 若有 owner 窗口则 `gtk_window_set_transient_for`；
    - `--windows-titlebar`：`gtk_window_set_decorated(FALSE)`，初始尺寸 = 客户区 + `max(0,cx)+1` / `max(0,cy)+1`；
-   - 默认模式：初始尺寸 = 客户区大小；
+   - 默认模式：初始尺寸 = 客户区宽度 × (客户区高度 + `menu_h`)；
    - 创建 `GtkPicture`（`can_shrink=TRUE`, `content_fit=FILL`, hexpand/vexpand, focusable）放进 `GtkOverlay` 再设为窗口 child。
 4. 连接信号（都以 `st` 为 user_data）：
    - 窗口 `notify::default-width/height` → `on_default_size_notify` → `wf_on_window_configure(st)`；
+   - 窗口 `notify::maximized` / `notify::fullscreened` → `on_host_state_notify`：宿主被合成器最大化/全屏而 guest 仍普通时调用 `wf_handle_host_maximized()` 发 `WF_CMD_WINDOW_MAXIMIZE` 让 Windows 窗口也进入最大化（Windows 顶栏按钮同步为“还原”）；反过来 guest 仍最大化、宿主已退出最大化/全屏时调用 `wf_handle_host_unmaximized()` 发 `WF_CMD_WINDOW_RESTORE` 并同步尺寸，避免 Windows 顶栏还显示“还原”图标而宿主画面被 `CONTAIN` 挤出巨大黑边；
+   - `GdkSurface` 的 `notify::width` / `notify::height` → `on_surface_size_notify` → `wf_on_window_configure(st)`：Wayland 合成器把窗口拖到屏幕边缘/角落分屏或最大化时，`GtkWindow:default-width/height` 可能不变，但 surface 尺寸会变；借此触发实时重排，让 guest 窗口按宿主 Picture 尺寸逐像素调整（不是把旧纹理拉伸）；
    - `close-request` → `on_close_request`（通知 guest 关闭并停捕获，然后通过 idle 调度 `wf_remove_window(..., TRUE)`）；`wf_remove_window()` 先断开窗口/图片信号，再 `gtk_window_destroy()`（此时 `WinState` 和 `GtkIMContext` 仍有效，销毁期间触发的 focus-out/leave 不会 use-after-free），最后才释放 IMContext/纹理/状态。
    - `map` → `on_map_cb`（设置 IM client widget、抢焦点、应用 anchor、安排初始尺寸同步、如果 guest 已最大化则最大化窗口）。
 5. 创建输入法：
@@ -595,6 +597,11 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
    - `GtkEventControllerScroll` 垂直：scroll。
 7. `gtk_window_present()`，发 `WF_CMD_CAPTURE_START`，打印 `window add ...`（带 dialog-parent 如有）。
 8. 如果新窗口不是对话框，扫描 `pending_dialogs` 中同 pid 的等待项并立即重试显示。
+
+#### 最小化/恢复
+
+- `wf_handle_window_update()` 看到 `ev->flags & WF_EVTF_MINIMIZED` 从无到有：置 `guest_minimized=TRUE`、发 `WF_CMD_CAPTURE_STOP`、调用 `gtk_window_minimize()`，宿主窗口最小化到任务栏而不是消失；
+- 恢复时（标志清除）：发 `WF_CMD_CAPTURE_START`、`gtk_window_unminimize()` 并 `gtk_window_present()`；代理侧配合宽限期避免恢复瞬间把窗口当成关闭后重建。
 
 #### 键盘处理 `on_key_pressed()`
 
@@ -666,7 +673,7 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
 
 #### 关键辅助
 
-- `visible_frame_border(st,&bx,&by)`：`--windows-titlebar` 返回 `max(0,ev.cx)+1, max(0,ev.cy)+1`，来自稳定的 watcher 事件，避开 D3D 缩放瞬时帧描述符造成的边框抖动；默认模式返回 0。
+- `visible_frame_border(st,&bx,&by)`：`--windows-titlebar` 返回 `max(0,ev.cx)+1, max(0,ev.cy)+1`，来自稳定的 watcher 事件，避开 D3D 缩放瞬时帧描述符造成的边框抖动；默认模式返回 `bx=0, by=menu_h`，所以宿主 Picture 高度 - 菜单栏高度 = 目标客户区高度。
 - `compute_guest_client_target(st,&w,&h)`：取当前 Picture 分配尺寸 `pw,ph`，减去可见边框得到 guest 客户区目标。Picture 尺寸在每次 configure 后已由 GTK 更新，比 `get_default_size()` 在 Wayland/X11 上更可靠。
 - `send_pending_if_possible(st)`：
   - 必须有 `pending_active` 且 `req_active==FALSE`；
@@ -702,6 +709,9 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
 - 最后 `maybe_auto_fit()`：只有距离上一次宿主 resize 请求和宿主交互都超过 4 秒、不在忽略期、非拖动/最大化/对齐/定时器状态，且 Picture 与显示尺寸差超过 96px 时，才调用 `wf_fit_linux_window_to_guest()` 跟随 guest 自主改尺寸，并设置 2 秒抑制期。宿主拖动/对齐期间 Windows 的尾部尺寸事件可能晚到，绝不能立刻把宿主窗口改回中间尺寸。
 - 发送节流与确认：`send_pending_if_possible()` 以约 35ms 最小间隔发送（约 28Hz），避免高频 `SetWindowPos` 把 Keil/SOLIDWORKS 这类重窗口拖到“未响应”；在途请求 260ms 无确认会清槽并发送最新 pending；若目标与当前 guest 尺寸只差 ≤2px，额外用 30ms 的 `ack_check_cb` 主动确认（避免 Windows 吸收 1px 调整导致永远收不到几何变化）。
 - 代理侧 `case WF_CMD_WINDOW_SET_RECT`：`SetWindowPos` 成功后立刻 `get_window_info(hwnd, wi)` 更新 `g_wins` 并推一条 `WF_EVT_WINDOW_UPDATE`，确认延迟从 watcher 的百毫秒级降到几毫秒，真实 Wayland 拖动不再每 500ms 才发一次请求。
+- 宿主侧退出最大化/全屏：`wf_handle_host_unmaximized()` 清掉本地 `guest_maximized` 和未完成的重排定时器、把 Picture 切回 `FILL`、发 `WF_CMD_WINDOW_RESTORE`，并立即按宿主当前 Picture 尺寸发起实时重排，让 guest 恢复到与宿主一致的普通尺寸（包括拖到半屏/角落的分屏尺寸）；只靠合成器改窗口而不同步 guest 时 Windows 窗口仍最大化，`wf_update_content_fit()` 会按宽高比用 `CONTAIN` 产生大黑边。
+- 宿主侧最大化/全屏同步：`wf_handle_host_maximized()` 把本地状态置为最大化并设置 `guest_maximize_pending`（在 guest 真正最大化前先保持 `FILL` 避免用旧尺寸计算出 `CONTAIN`），发 `WF_CMD_WINDOW_MAXIMIZE`；guest 的 `MAXIMIZED` 事件到达后清掉 pending，再按实际的宿主/guest 宽高比决定 `FILL`/`CONTAIN`。
+- 最大化后画面重新适配：`wf_on_window_configure()` 在 `guest_maximized` 时立即调用 `wf_update_content_fit()` 并安排 1ms 的 `fit_recheck_cb`，确保宿主动画分配完成后用新的 Picture 尺寸重算 fit（静态窗口不再依赖新帧到达；之前残留的 `CONTAIN` 会让最大化窗口顶部出现细黑边）。
 
 #### 初始映射适配 `window_size_sync_cb`
 
@@ -748,15 +758,12 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
 
 #### 坐标换算
 
-Python/Qt 版本与 C 版本使用同一套坐标关系：
-
-- 弹窗帧纹理里客户区矩形 `(cx,cy,cw,ch)` 是弹窗窗口内部偏移，乘 host 缩放比例 `sx,sy` 得到 Picture 尺寸。
-- 弹窗客户区在 guest 屏幕的坐标：`popup_fb_x = pev.wx + max(0,(pev.ww - vis_w)/2)`，`popup_fb_y = pev.wy`，`popup_cx = popup_fb_x + cx`、`popup_cy = popup_fb_y + cy`。这里可见宽度用帧描述符的 `content_w`（去掉不可见 DWM 边框的可见窗口尺寸）。
-- owner 显示区域：`o_fb_x/or_fb_y` 类似；标题栏模式显示完整的 `(o_fb_x,o_fb_y,ost.content_w,ost.content_h)`，默认模式显示客户区 `(o_fb_x+frame_cx, o_fb_y+frame_cy, ost.cw, ost.ch)`。
-- host 缩放 `sx = owner_picture_w / disp_w`，`sy = owner_picture_h / disp_h`。
-- 弹窗 host 尺寸 `host_w = round(cw*sx)`，`host_h = round(ch*sy)`；在 owner Picture 上的位置 `hx = round((popup_cx - disp_x)*sx)`，`hy = round((popup_cy - disp_y)*sy)`。
+- 代理帧描述符里 `tex_x/tex_y` 是捕获纹理中可见窗口原点在 guest 屏幕的坐标；`cx/cy` 是客户区相对可见窗口原点的偏移，`cw/ch` 是客户区尺寸。
+- 弹窗客户区在 guest 屏幕的坐标：`popup_cx = tex_x + cx`，`popup_cy = tex_y + cy`；主机上弹窗显示尺寸为 `(cw* sx, ch* sy)`，其中 host 缩放来自 owner 帧的 `sx = owner_picture_w / disp_w`、`sy = owner_picture_h / disp_h`。
+- owner 最新一帧的显示区域取 `ost->frame_disp_x/y/w/h`（标题栏模式是完整可见窗口，默认模式是客户区）；尚未收到帧时退回到基于 `WfEvent` 的估算。owner 客户区屏幕原点为 `ost->frame_client_ox/oy`（无帧时用 `ev.wx + ev.cx`、`ev.wy + ev.cy`）。
+- 弹窗在 owner Picture 上的位置：`hx = round((popup_cx - disp_x)*sx)`，`hy = round((popup_cy - disp_y)*sy)`；host 尺寸 `host_w = round(cw*sx)`、`host_h = round(ch*sy)`。
 - `GtkPopover` 的 `pointing_to` 指向矩形：x 指向弹窗水平中心 `hx + host_w/2`，y 指向 `hy-1`（GTK 会从 pointing 矩形下方 1px 开始显示），这样弹窗左上角正好落在 `(hx,hy)`。
-- 鼠标事件反向换算：`owner_x = popup_cx + lx/sx - owner_cx`，`owner_y` 同理；发给 owner HWND 的输入坐标是相对 owner 客户区的坐标。这里 `owner_cx = o_fb_x + frame_cx`、`owner_cy = o_fb_y + frame_cy`。
+- 鼠标事件反向换算：`owner_x = popup_cx + lx/sx - owner_cx`，`owner_y` 同理（`owner_cx/cy` 为 `frame_client_ox/oy`）；发给 owner HWND 的输入坐标是相对 owner 客户区的坐标。
 
 #### 交互回调
 
@@ -799,10 +806,13 @@ Python/Qt 版本与 C 版本使用同一套坐标关系：
    - `g_buf`：AWE 缓冲区基地址；`g_ctl`：指向缓冲区偏移 0 的 `WfControl*`；
    - `g_wins`：HWND → `WinInfo`（标题、类名、rect、client origin、flags、caret 等）。
 2. **环操作**：`evt_push`、`cmd_pop`、`input_pop`、`frame_push`，以及事件/帧填充辅助（`fill_event` 等）。注意它们都是单生产者/单消费者或加锁保护。
+3. **逐应用身份与图标（Linux 任务栏）**：代理对新出现的顶层窗口调用 `ensure_app_files(pid)`，读取进程 exe 路径、版本资源 `FileDescription`（显示名）和 `PrivateExtractIconsW`/`ExtractIconExW` 图标，写到 guest 共享目录 `D:\winferry\run\apps\<pid>.meta`（`name=`/`id=`）与 `<pid>.icon`（`WFICON1` 头 + 32 位 BGRA 像素）；客户端在 `wf_ensure_window()` 里通过 QGA 读取这两个文件，生成 `~/.local/share/applications/winferry-<exe>.desktop` 和 `~/.local/share/icons/hicolor/64x64/apps/winferry-<exe>.png`，并在 Wayland 下通过 `gdk_wayland_toplevel_set_application_id()` 把每个窗口的 `xdg_toplevel.app_id` 设为对应 Windows 应用的 id，使 GNOME/Ubuntu 任务栏显示该应用的名称和图标（而不是统一的 `org.winferry.Client` 齿轮图标）；同一 PID 的身份会缓存复用，对话框共享父进程身份。
 3. **窗口跟踪 `watcher_thread`**：
    - 每 120ms 枚举顶层可见窗口并过滤 popup/dialog/tooltip 等；
    - 对每个窗口读 `GetWindowRect`、`GetClientRect`、`ClientToScreen`、`DwmGetWindowAttribute`、`GetGUIThreadInfo().rcCaret`、DPI 等；
+   - 有菜单时用 `GetMenu` + `GetMenuBarInfo(OBJID_MENU)` 求菜单栏高度 `menu_h`（相对可见窗口坐标）；无菜单为 0；放入 `WinInfo`/`WfEvent` 并在变化时推送 `WINDOW_UPDATE`；
    - 窗口增加/属性变化时推 `WF_EVT_WINDOW_ADD/UPDATE`，消失推 `REMOVE`；
+   - 最小化处理：`IsIconic` 为真的窗口仍保留在跟踪表里并带 `WF_EVTF_MINIMIZED`，沿用上次有效几何（避免使用 `-32000,-32000,160x28` 的最小化矩形）；首次扫描就最小化的窗口不主动创建宿主窗口；最小化窗口短暂从 `EnumWindows` 消失时给约 1.8 秒宽限（15 × 120ms），避免恢复瞬间被当成销毁+重建；
    - 对 `#32768`、`ComboLBox`、无标题且有 owner 的 `WS_POPUP` 设置 `WF_EVTF_POPUP`；
    - 更新 `heartbeat_ms`。
 4. **输入线程 `input_thread` / `handle_input`**：
@@ -819,13 +829,14 @@ Python/Qt 版本与 C 版本使用同一套坐标关系：
      - 读当前 Windows 剪贴板文本，若与 `last_text` 不同且非空：写入共享槽，设置 `clip_len`、`clip_source=1`，`InterlockedExchange64` 把 `clip_seq` 设为 `seq+1`，更新 `last_text`。
    - `read_windows_clipboard` / `write_windows_clipboard` 带重试 `OpenClipboard` 5 次，使用 `CF_UNICODETEXT`。
 6. **WGC 帧捕获线程**（`start_capture` 里的 lambda/函数）：
+   - 最大化/全屏窗口（`IsZoomed`）改用**单窗口** `PrintWindow(..., PW_RENDERFULLCONTENT)` 路径（`capture_gdi_fallback(..., zoom_only=true)`，不直接抓屏，不会把上面的弹窗/对话框重复录进父窗口画面）；Win10 的 WGC 对最大化窗口纹理底部会少约 7 行（状态栏文字下半截被裁掉），而 PrintWindow 的 WR 大小 DIB 里可见内容完整位于 `(fb-wr)` 偏移、尺寸 `fb`（1920x1040），可拿到完整像素；还原普通窗口后再切回 WGC；菜单 `#32768` 的 GDI 回退也使用单窗口 PrintWindow；
    - 创建 D3D11 device、`GraphicsCaptureItem`（`IGraphicsCaptureItemInterop::CreateForWindow`）和 `Direct3D11CaptureFramePool`（B8G8R8A8UIntNormalized）；
    - 循环：
      - 如果 `item->get_Size()` 的宽高与 `pool_sz` 不同，调用 `pool->Recreate(...)`，清空上一帧缓存 `prev`、重置发送节流；
      - `TryGetNextFrame`，取回 D3D11 texture，创建 staging texture 并 `CopyResource`/`Map`；
      - 与 `prev` 做整帧 `memcmp`（跳过未变化帧；`task->force` 时强制发送）；
-     - 变化时拷贝到 `cur`，读当前 `GetWindowRect`、`DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)`、`GetClientRect`、`ClientToScreen` 计算外框和客户区偏移；
-     - `frame_push(hwnd, cur, width, height, cs.Width, cs.Height, wr, cr, cx, cy)` 写入帧环（如果环满设置 `force` 下帧再试并记 dropped）。
+     - 变化时拷贝到 `cur`，读当前 `GetWindowRect`、`DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)`、`GetClientRect`、`ClientToScreen` 计算可见窗口尺寸、客户区偏移和纹理原点；
+     - `frame_push(hwnd, cur, width, height, content_w, content_h, wr, cr, cx, cy, vis_x, vis_y, tex_x, tex_y, menu_h)` 写入帧环：通过扫描纹理 alpha 通道得到不透明内容包围盒 `(vis_x,vis_y,content_w,content_h)`（普通窗口和最大化窗口的 DWM 内缩不同，最大化可能顶部内缩 1/8px、底部少 7px，不能写死 `(0,0)`），`cx/cy = cp - fb.origin`，`tex_x/y = fb.left/top`；默认模式的 `def_x=vis_x+cx`、`def_y=vis_y+cy-menu_h`、`def_w=cw`、`def_h=ch+menu_h`（保留菜单栏，去掉标题栏，并裁剪到不透明区域内）（如果环满设置 `force` 下帧再试并记 dropped）。
    - 每 5 秒打印 `capture stats ... seen_fps/changed_fps/sent_fps/dropped`。
 7. **主线程命令循环**：
    - 启动 AWE 缓冲区、初始化 `g_ctl` 字段、写 PFN 表（临时文件 + `MoveFileEx` 原子替换）、启动三个线程；
@@ -834,11 +845,13 @@ Python/Qt 版本与 C 版本使用同一套坐标关系：
      - `WF_CMD_WINDOW_CLOSE` → `PostMessageW(WM_CLOSE)`；
      - `WF_CMD_WINDOW_MINIMIZE` → `ShowWindow(SW_MINIMIZE)`；
      - `WF_CMD_WINDOW_FOCUS` → `force_foreground`；
+     - `WF_CMD_WINDOW_RESTORE` → 若窗口最小化或最大化则 `ShowWindow(SW_RESTORE)`，并立刻 `get_window_info` + 推 `WINDOW_UPDATE` 清掉 `MAXIMIZED` 标志；
+     - `WF_CMD_WINDOW_MAXIMIZE` → 窗口最小化则先恢复，再 `ShowWindow(SW_MAXIMIZE)`，立刻推 `WINDOW_UPDATE`；
      - `WF_CMD_WINDOW_SET_RECT`：校验宽高 ≥120/80，如果最小化或最大化先 `SW_RESTORE`，然后 `SetWindowPos(hwnd, NULL, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE)`，记录 before/after 日志；
      - `WF_CMD_HELLO`：在锁内把所有 `g_wins` 重新以 `WINDOW_ADD` 推一遍（用于客户端新连接或匹配词变化）。
    - 每次循环 `Sleep(1)`。
 
-**重要细节**：代理的 `content_w/content_h` 来自 `frame->get_ContentSize()`（WGC 帧可见内容尺寸），客户端在 `--windows-titlebar` 模式下用它作为可见窗口裁剪尺寸；`cx/cy/cw/ch` 是客户区相对 `DWMWA_EXTENDED_FRAME_BOUNDS` 原点的偏移和客户区大小。协议里保留 `wx/wy/ww/wh` 为 `GetWindowRect` 外框（Windows 逻辑坐标），用于请求 `SetWindowPos` 时保持位置。
+**重要细节**：WGC 帧表面尺寸按 `GetWindowRect` 外框分配，但可见窗口内容绘制在纹理内部，四周有透明内边距，内缩量在普通窗口与最大化窗口不同；agent 扫描 alpha 通道得到不透明内容包围盒作为 `(vis_x,vis_y,content_w,content_h)`，客户端标题栏模式按该区域裁剪，保证普通/最大化都没有黑边。`cx/cy/cw/ch` 是客户区相对可见窗口原点的偏移和客户区大小，`tex_x/tex_y` 是可见窗口原点在 guest 屏幕的坐标（`fb.left/fb.top`，标题栏模式初始窗口尺寸用 `cw+max(0,cx)+1` 估算可见窗口大小）。GDI 回退捕获本身只截取可见窗口区域，也按同一套字段填写。协议里保留 `wx/wy/ww/wh` 为 `GetWindowRect` 外框（Windows 逻辑坐标），用于请求 `SetWindowPos` 时保持位置。
 
 ---
 

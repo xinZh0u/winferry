@@ -82,6 +82,8 @@ extern "C" {
 #define WF_CMD_WINDOW_FOCUS   5u
 #define WF_CMD_WINDOW_SET_RECT 6u  /* a=x, b=y, c=outer width, d=outer height (guest screen pixels) */
 #define WF_CMD_HELLO          7u
+#define WF_CMD_WINDOW_RESTORE 8u  /* restore guest window from maximized/minimized */
+#define WF_CMD_WINDOW_MAXIMIZE 9u /* maximize guest window to match host maximized/fullscreen */
 
 /* Input event types (host -> agent) */
 #define WF_INPUT_KEY          1u
@@ -139,7 +141,7 @@ typedef struct WfEvent {
     uint32_t flags;
     uint64_t window_id;
     uint32_t pid;
-    uint32_t reserved;
+    int32_t  menu_h;           /* Windows menu-bar height kept in Linux-native-titlebar mode (0 = none) */
     int32_t  wx, wy, ww, wh;   /* outer window rect in guest screen coordinates */
     int32_t  cx, cy, cw, ch;   /* client area offset inside outer rect + client size */
     uint32_t dpi;
@@ -179,7 +181,10 @@ typedef struct WfFrameDesc {
     int32_t  wx, wy, ww, wh;
     int32_t  cx, cy, cw, ch;
     uint64_t timestamp_ms;
-    uint8_t  pad[44];
+    int32_t  vis_x, vis_y; /* titlebar-mode crop origin (opaque visible content top-left in texture) */
+    int32_t  tex_x, tex_y; /* visible-frame origin in guest screen coordinates */
+    int32_t  def_x, def_y, def_w, def_h; /* Linux-native-titlebar crop (menu bar + client, no Windows titlebar) */
+    uint8_t  pad[12];
 } WfFrameDesc;
 
 #pragma pack(pop)

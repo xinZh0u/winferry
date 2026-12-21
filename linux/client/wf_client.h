@@ -7,9 +7,10 @@
 #include <gtk/gtk.h>
 
 #define WF_POPUP_CSS \
-    "popover.winferry-menu { background: transparent; padding: 0; margin: 0; border: none; box-shadow: none; }\n" \
-    "popover.winferry-menu > contents { background: transparent; padding: 0; margin: 0; border: none; box-shadow: none; }\n" \
-    "window.winferry-forward { background-color: #000000; }\n"
+    "popover.winferry-menu { background: transparent; padding: 0; margin: 0; border: none; border-radius: 0; box-shadow: none; outline: none; }\n" \
+    "popover.winferry-menu > contents { background: transparent; padding: 0; margin: 0; border: none; border-radius: 0; box-shadow: none; }\n" \
+    "popover.winferry-menu picture { border-radius: 0; }\n" \
+    "window.winferry-forward, window.winferry-forward.csd, window.winferry-forward.solid-csd { background-color: #ffffff; margin: 0; padding: 0; border: none; border-radius: 0; box-shadow: none; outline: none; }\n"
 
 typedef struct App App;
 typedef struct WinState WinState;
@@ -49,7 +50,10 @@ struct WinState {
     int cw, ch;
     int frame_w, frame_h, frame_cx, frame_cy;
     int frame_client_x, frame_client_y, frame_client_w, frame_client_h;
+    int frame_disp_x, frame_disp_y, frame_disp_w, frame_disp_h; /* latest frame visible/client crop in screen coords */
+    int frame_client_ox, frame_client_oy;                        /* latest frame client origin in screen coords */
     int content_w, content_h;
+    int menu_h; /* Windows menu bar height kept by Linux-native-titlebar mode */
 
     int im_ax, im_ay, im_ah; /* caret/client-coordinate anchor */
     gboolean im_anchor_set;
@@ -60,6 +64,7 @@ struct WinState {
     gboolean pending_active;
     int pending_cw, pending_ch;
     guint initial_timeout;
+    guint fit_timeout;
     guint stall_timeout;
     guint live_timeout;
     guint ack_timeout;
@@ -75,11 +80,13 @@ struct WinState {
     gint64 last_host_interaction_us;
     gint64 ignore_autofit_until_us;
     gint64 ignore_configure_until_us;
+    int restore_wait_attempts;
     gboolean host_dragging;
     const char *cursor_name; /* static string or NULL */
 
     gboolean guest_minimized;
     gboolean guest_maximized;
+    gboolean guest_maximize_pending;
     gboolean host_align_active;
     int host_align_attempts;
     GtkContentFit content_fit;
@@ -164,7 +171,12 @@ void wf_clipboard_init(App *app);
 void wf_resize_cancel_timers(WinState *st);
 void wf_on_window_configure(WinState *st);
 void wf_set_guest_maximized(WinState *st, gboolean maximized);
+void wf_handle_host_unmaximized(WinState *st);
+void wf_handle_host_maximized(WinState *st);
 void wf_update_content_fit(WinState *st);
+void wf_view_set_texture(GtkWidget *view, GdkTexture *texture);
+void wf_view_set_fit(GtkWidget *view, GtkContentFit fit);
+void wf_view_set_layout_state(GtkWidget *view, int expected_w, int expected_h, gboolean allow_stretch);
 void wf_clear_host_drag(WinState *st);
 void wf_schedule_live_resize(WinState *st, guint delay_ms);
 void wf_schedule_final_resize(WinState *st, guint delay_ms);

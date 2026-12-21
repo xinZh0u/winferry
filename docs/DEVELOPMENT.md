@@ -203,7 +203,7 @@ ls -l /run/winferry/shm-helper.sock
   -DINITGUID -D_WIN32_WINNT=0x0A00 -static -static-libgcc -static-libstdc++ `
   -I D:\winferry\spike\fixinc -I D:\winferry\include D:\winferry\src\winferry_agent.cpp `
   -o C:\Windows\Temp\winferry-agent-new.exe `
-  -ld3d11 -ldxgi -lruntimeobject -lole32 -loleaut32 -luuid -luser32 -lgdi32 -lpsapi -ldwmapi
+  -ld3d11 -ldxgi -lruntimeobject -lole32 -loleaut32 -luuid -luser32 -lgdi32 -lpsapi -ldwmapi -lshell32 -lversion
 ```
 
 部署（通过 QGA 的 PowerShell）：

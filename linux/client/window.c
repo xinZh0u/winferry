@@ -1,5 +1,8 @@
 /* Forwarded Linux windows: GTK4 toplevel, input, IME, drag/resize grips and dialogs. */
 #include "wf_client.h"
+#include "../core/wf_qga.h"
+#include <gdk/wayland/gdkwayland.h>
+#include <glib/gstdio.h>
 #include <math.h>
 #include <string.h>
 
@@ -7,6 +10,115 @@ typedef struct {
     App *app;
     guint64 wid;
 } WinRetryCtx;
+
+/* Custom view widget for a forwarded window. In normal steady state its texture matches the
+ * widget allocation and is drawn 1:1. During live window drags/resizes Windows frames lag behind
+ * the host size, so instead of stretching the old texture to fill (which deforms text/UI), we
+ * draw the old pixels at natural 1:1 size anchored top-left and leave the not-yet-updated area
+ * blank (window background white). Maximized windows may still use FILL/CONTAIN once the frame
+ * matches the current guest geometry. */
+typedef struct {
+    GtkWidget parent_instance;
+    GdkTexture *texture;
+    GtkContentFit fit;
+    int expected_w, expected_h;
+    gboolean allow_stretch;
+} WfView;
+
+typedef struct { GtkWidgetClass parent_class; } WfViewClass;
+G_DEFINE_TYPE(WfView, wf_view, GTK_TYPE_WIDGET)
+
+static void wf_view_dispose(GObject *obj) {
+    WfView *v = (WfView *)obj;
+    g_clear_object(&v->texture);
+    G_OBJECT_CLASS(wf_view_parent_class)->dispose(obj);
+}
+
+static void wf_view_measure(GtkWidget *widget, GtkOrientation orient, int for_size,
+                            int *minimum, int *natural, int *minimum_baseline, int *natural_baseline) {
+    (void)for_size; (void)minimum_baseline; (void)natural_baseline;
+    WfView *v = (WfView *)widget;
+    *minimum = 0;
+    int nat = 0;
+    if (v->texture) {
+        int scale = MAX(1, gtk_widget_get_scale_factor(widget));
+        nat = (orient == GTK_ORIENTATION_HORIZONTAL ? gdk_texture_get_width(v->texture)
+                                                     : gdk_texture_get_height(v->texture)) / scale;
+    }
+    *natural = nat;
+}
+
+static void wf_view_snapshot(GtkWidget *widget, GtkSnapshot *snapshot) {
+    WfView *v = (WfView *)widget;
+    if (!v->texture) return;
+    int aw = gtk_widget_get_width(widget), ah = gtk_widget_get_height(widget);
+    int tw = gdk_texture_get_width(v->texture), th = gdk_texture_get_height(v->texture);
+    if (aw <= 0 || ah <= 0 || tw <= 0 || th <= 0) return;
+    int scale = MAX(1, gtk_widget_get_scale_factor(widget));
+    double lw = (double)tw / scale, lh = (double)th / scale;
+    graphene_rect_t dst;
+    gboolean use_fit = FALSE;
+    if (v->allow_stretch && v->expected_w > 0 && v->expected_h > 0 &&
+        ABS(tw - v->expected_w) <= 2 && ABS(th - v->expected_h) <= 2) {
+        use_fit = TRUE;
+    } else if (!v->allow_stretch) {
+        /* Normal window: only stretch when texture is already the current allocation size
+         * (steady state / pixel alignment); mid-resize lagging frames are drawn 1:1. */
+        if (ABS(lw - aw) <= 1.0 && ABS(lh - ah) <= 1.0) use_fit = TRUE;
+    }
+    if (!use_fit) {
+        dst = GRAPHENE_RECT_INIT(0, 0, lw, lh);
+    } else if (v->fit == GTK_CONTENT_FIT_CONTAIN) {
+        double s = MIN((double)aw / tw, (double)ah / th);
+        double dw = tw * s, dh = th * s;
+        dst = GRAPHENE_RECT_INIT((aw - dw) / 2.0, (ah - dh) / 2.0, dw, dh);
+    } else {
+        dst = GRAPHENE_RECT_INIT(0, 0, aw, ah);
+    }
+    gtk_snapshot_push_clip(snapshot, &GRAPHENE_RECT_INIT(0, 0, aw, ah));
+    gtk_snapshot_append_texture(snapshot, v->texture, &dst);
+    gtk_snapshot_pop(snapshot);
+}
+
+static void wf_view_class_init(WfViewClass *klass) {
+    G_OBJECT_CLASS(klass)->dispose = wf_view_dispose;
+    GTK_WIDGET_CLASS(klass)->measure = wf_view_measure;
+    GTK_WIDGET_CLASS(klass)->snapshot = wf_view_snapshot;
+}
+
+static void wf_view_init(WfView *self) {
+    self->fit = GTK_CONTENT_FIT_FILL;
+    gtk_widget_set_overflow(GTK_WIDGET(self), GTK_OVERFLOW_HIDDEN);
+}
+
+static GtkWidget *wf_view_new(void) {
+    return g_object_new(wf_view_get_type(), NULL);
+}
+
+void wf_view_set_texture(GtkWidget *view, GdkTexture *texture) {
+    if (!view || !G_TYPE_CHECK_INSTANCE_TYPE(view, wf_view_get_type())) return;
+    WfView *v = (WfView *)view;
+    if (v->texture == texture) { gtk_widget_queue_draw(view); return; }
+    g_clear_object(&v->texture);
+    v->texture = texture ? g_object_ref(texture) : NULL;
+    gtk_widget_queue_resize(view);
+    gtk_widget_queue_draw(view);
+}
+
+void wf_view_set_fit(GtkWidget *view, GtkContentFit fit) {
+    if (!view || !G_TYPE_CHECK_INSTANCE_TYPE(view, wf_view_get_type())) return;
+    WfView *v = (WfView *)view;
+    if (v->fit != fit) { v->fit = fit; gtk_widget_queue_draw(view); }
+}
+
+void wf_view_set_layout_state(GtkWidget *view, int expected_w, int expected_h, gboolean allow_stretch) {
+    if (!view || !G_TYPE_CHECK_INSTANCE_TYPE(view, wf_view_get_type())) return;
+    WfView *v = (WfView *)view;
+    if (v->expected_w != expected_w || v->expected_h != expected_h || v->allow_stretch != allow_stretch) {
+        v->expected_w = expected_w; v->expected_h = expected_h; v->allow_stretch = allow_stretch;
+        gtk_widget_queue_draw(view);
+    }
+}
 
 /* ---------------- geometry / helpers ---------------- */
 
@@ -60,6 +172,125 @@ static gboolean dialog_parent_for(App *app, const WfEvent *ev, guint64 *out_wid)
     return FALSE;
 }
 
+/* ---------------- Windows app identity for Linux taskbar ---------------- */
+
+typedef struct {
+    char *app_id;
+    char *name;
+} AppIdentity;
+
+static GHashTable *g_app_identities = NULL; /* pid -> AppIdentity* */
+static GHashTable *g_app_assets_done = NULL; /* app_id -> GINT_TO_POINTER(1) */
+
+static AppIdentity *load_app_identity(const App *app, guint32 pid) {
+    if (!g_app_identities) g_app_identities = g_hash_table_new(g_direct_hash, g_direct_equal);
+    if (!g_app_assets_done) g_app_assets_done = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    AppIdentity *cached = g_hash_table_lookup(g_app_identities, GUINT_TO_POINTER(pid));
+    if (cached) return cached;
+    AppIdentity *id = g_new0(AppIdentity, 1);
+    g_hash_table_insert(g_app_identities, GUINT_TO_POINTER(pid), id);
+    const char *domain = app->settings.domain ? app->settings.domain : "win10-phys";
+    char *meta_path = g_strdup_printf("D:/winferry/run/apps/%u.meta", pid);
+    char *data = NULL; gsize len = 0; char *err = NULL;
+    if (wf_qga_read_guest_file(domain, meta_path, &data, &len, &err)) {
+        char *text = g_strndup(data, len);
+        char **lines = g_strsplit(text, "\n", -1);
+        for (int i = 0; lines[i]; i++) {
+            char *line = g_strstrip(lines[i]);
+            if (g_str_has_prefix(line, "name=")) { g_free(id->name); id->name = g_strdup(line + 5); }
+            else if (g_str_has_prefix(line, "id=")) {
+                g_free(id->app_id);
+                id->app_id = g_strdup(line + 3);
+                for (char *p = id->app_id; *p; p++) {
+                    if (!g_ascii_isalnum(*p) && *p != '-' && *p != '_' && *p != '.') *p = '-';
+                }
+            }
+        }
+        g_strfreev(lines);
+        g_free(text);
+    }
+    g_free(meta_path); g_free(data); g_free(err);
+    if (!id->app_id || !*id->app_id) return id;
+    if (g_hash_table_contains(g_app_assets_done, id->app_id)) return id;
+
+    char *icon_guest = g_strdup_printf("D:/winferry/run/apps/%u.icon", pid);
+    gboolean have_icon = FALSE;
+    if (wf_qga_read_guest_file(domain, icon_guest, &data, &len, &err)) {
+        if (len >= 16 && memcmp(data, "WFICON1", 7) == 0) {
+            guint32 w = 0, h = 0;
+            memcpy(&w, data + 8, 4); memcpy(&h, data + 12, 4);
+            if (w > 0 && h > 0 && w <= 512 && h <= 512 && len == 16 + (gsize)w * h * 4) {
+                GBytes *gb = g_bytes_new(data + 16, (gsize)w * h * 4);
+                GdkTexture *tex = gdk_memory_texture_new(w, h, GDK_MEMORY_B8G8R8A8, gb, (int)(w * 4));
+                g_bytes_unref(gb);
+                if (tex) {
+                    char *icon_dir = g_build_filename(g_get_user_data_dir(), "icons", "hicolor",
+                                                      w == 64 && h == 64 ? "64x64" : (w == 48 && h == 48 ? "48x48" : "64x64"),
+                                                      "apps", NULL);
+                    g_mkdir_with_parents(icon_dir, 0755);
+                    char *icon_png = g_strdup_printf("%s/%s.png", icon_dir, id->app_id);
+                    if (w != 64 || h != 64) {
+                        /* Keep desktop Icon path flat: save at 64x64 dir regardless of source size. */
+                        char *flat_dir = g_build_filename(g_get_user_data_dir(), "icons", "hicolor", "64x64", "apps", NULL);
+                        g_mkdir_with_parents(flat_dir, 0755);
+                        g_free(icon_png);
+                        icon_png = g_strdup_printf("%s/%s.png", flat_dir, id->app_id);
+                        g_free(flat_dir);
+                    }
+                    if (gdk_texture_save_to_png(tex, icon_png)) have_icon = TRUE;
+                    g_free(icon_png); g_free(icon_dir);
+                    g_object_unref(tex);
+                }
+            }
+        }
+    }
+    g_free(icon_guest); g_free(data); g_free(err);
+
+    char *apps_dir = g_build_filename(g_get_user_data_dir(), "applications", NULL);
+    g_mkdir_with_parents(apps_dir, 0755);
+    char *desk_path = g_strdup_printf("%s/%s.desktop", apps_dir, id->app_id);
+    char *icon_path = g_strdup_printf("%s/icons/hicolor/64x64/apps/%s.png",
+                                      g_get_user_data_dir(), id->app_id);
+    GKeyFile *kf = g_key_file_new();
+    g_key_file_set_string(kf, "Desktop Entry", "Type", "Application");
+    g_key_file_set_string(kf, "Desktop Entry", "Name", (id->name && *id->name) ? id->name : id->app_id);
+    g_key_file_set_string(kf, "Desktop Entry", "Comment", "WinFerry forwarded Windows application");
+    g_key_file_set_string(kf, "Desktop Entry", "Exec", "winferry-client");
+    g_key_file_set_string(kf, "Desktop Entry", "Icon", have_icon ? icon_path : "application-x-executable");
+    g_key_file_set_boolean(kf, "Desktop Entry", "Terminal", FALSE);
+    g_key_file_set_boolean(kf, "Desktop Entry", "NoDisplay", TRUE);
+    g_key_file_set_boolean(kf, "Desktop Entry", "StartupNotify", FALSE);
+    GError *kerr = NULL;
+    if (!g_key_file_save_to_file(kf, desk_path, &kerr)) {
+        wf_client_log("desktop entry write failed %s: %s", desk_path, kerr ? kerr->message : "?");
+        g_clear_error(&kerr);
+    }
+    g_key_file_unref(kf);
+    g_hash_table_insert(g_app_assets_done, g_strdup(id->app_id), GINT_TO_POINTER(1));
+    wf_client_log("app identity pid=%u id=%s name=%s icon=%d", pid, id->app_id,
+                  id->name ? id->name : "", have_icon ? 1 : 0);
+    g_free(desk_path); g_free(icon_path); g_free(apps_dir);
+    return id;
+}
+
+static void set_window_wayland_app_id(WinState *st, const char *app_id) {
+    if (!st || !st->window || !app_id || !*app_id) return;
+    GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(st->window));
+    if (!surface) return;
+    GdkDisplay *display = gdk_surface_get_display(surface);
+    if (display && GDK_IS_WAYLAND_DISPLAY(display) && GDK_IS_TOPLEVEL(surface))
+        gdk_wayland_toplevel_set_application_id(GDK_TOPLEVEL(surface), app_id);
+}
+
+static const char *apply_window_app_identity(App *app, WinState *st, guint32 pid) {
+    AppIdentity *id = load_app_identity(app, pid);
+    if (!id || !id->app_id || !*id->app_id) return NULL;
+    gtk_window_set_icon_name(GTK_WINDOW(st->window), id->app_id);
+    gtk_widget_realize(GTK_WIDGET(st->window));
+    set_window_wayland_app_id(st, id->app_id);
+    return id->app_id;
+}
+
 /* ---------------- IME ---------------- */
 
 static void apply_im_anchor_impl(WinState *st, const char *source) {
@@ -75,8 +306,10 @@ static void apply_im_anchor_impl(WinState *st, const char *source) {
             x = fx * pw / dw; y = fy * ph / dh; h = MAX(12.0, ah * ph / (double)dh);
         } else { x = ax; y = ay; h = MAX(12, ah); }
     } else if (pw > 0 && ph > 0 && st->cw > 0 && st->ch > 0) {
-        x = (double)ax * pw / st->cw; y = (double)ay * ph / st->ch;
-        h = MAX(12.0, ah * ph / (double)st->ch);
+        int dh = st->ch + MAX(0, st->menu_h);
+        x = (double)ax * pw / st->cw;
+        y = (double)(ay + MAX(0, st->menu_h)) * ph / dh;
+        h = MAX(12.0, ah * ph / (double)dh);
     } else { x = ax; y = ay; h = MAX(12, ah); }
     GdkRectangle r = { (int)lround(x), (int)lround(y), 1, MAX(12, (int)lround(h)) };
     gtk_im_context_set_cursor_location(st->im, &r);
@@ -164,6 +397,28 @@ static void on_default_size_notify(GObject *obj, GParamSpec *pspec, gpointer dat
     wf_on_window_configure(st);
 }
 
+static void on_host_state_notify(GObject *obj, GParamSpec *pspec, gpointer data) {
+    (void)pspec;
+    WinState *st = data;
+    GtkWindow *win = GTK_WINDOW(obj);
+    if (!gtk_widget_get_mapped(GTK_WIDGET(st->window))) return;
+    gboolean host_max = gtk_window_is_maximized(win);
+    gboolean host_fs = gtk_window_is_fullscreen(win);
+    if (!st->guest_maximized) {
+        if (host_max || host_fs) wf_handle_host_maximized(st);
+    } else if (!host_max && !host_fs) {
+        wf_handle_host_unmaximized(st);
+    }
+}
+
+static void on_surface_size_notify(GObject *obj, GParamSpec *pspec, gpointer data) {
+    (void)obj; (void)pspec;
+    WinState *st = data;
+    /* Compositor maximize/tile/snap changes the GdkSurface size without updating
+     * GtkWindow:default-width/height; this drives point-to-point guest resizing. */
+    wf_on_window_configure(st);
+}
+
 /* ---------------- close / remove ---------------- */
 
 static gboolean destroy_window_idle(gpointer data) {
@@ -197,7 +452,11 @@ void wf_remove_window(App *app, guint64 wid, gboolean destroy_widget) {
     if (!st) return;
     wf_map_remove_u64(app->windows, wid);
     wf_resize_cancel_timers(st);
-    if (st->window) g_signal_handlers_disconnect_by_data(st->window, st);
+    if (st->window) {
+        GdkSurface *surf = gtk_native_get_surface(GTK_NATIVE(st->window));
+        if (surf) g_signal_handlers_disconnect_by_data(surf, st);
+        g_signal_handlers_disconnect_by_data(st->window, st);
+    }
     if (st->picture) g_signal_handlers_disconnect_by_data(st->picture, st);
     /* Destroy while WinState/IMContext are still valid: GTK emits focus-out/leave during
      * destruction and those controllers still reference st. */
@@ -218,6 +477,10 @@ void wf_remove_window(App *app, guint64 wid, gboolean destroy_widget) {
 static gboolean on_map_cb(GtkWidget *widget, gpointer data) {
     (void)widget;
     WinState *st = data;
+    {
+        AppIdentity *aid = load_app_identity(st->app, st->ev.pid);
+        if (aid && aid->app_id && *aid->app_id) set_window_wayland_app_id(st, aid->app_id);
+    }
     gtk_im_context_set_client_widget(st->im, st->picture);
     gtk_widget_grab_focus(st->picture);
     if (!st->im_anchor_set) {
@@ -225,9 +488,15 @@ static gboolean on_map_cb(GtkWidget *widget, gpointer data) {
         st->im_ax = 24; st->im_ay = 64; st->im_ah = 20;
     }
     wf_apply_im_anchor(st, "map");
+    GdkSurface *surf = gtk_native_get_surface(GTK_NATIVE(st->window));
+    if (surf) {
+        g_signal_handlers_disconnect_by_data(surf, st);
+        g_signal_connect(surf, "notify::width", G_CALLBACK(on_surface_size_notify), st);
+        g_signal_connect(surf, "notify::height", G_CALLBACK(on_surface_size_notify), st);
+    }
     wf_schedule_window_size_sync(st, TRUE, 25);
     if (st->guest_maximized) {
-        gtk_picture_set_content_fit(GTK_PICTURE(st->picture), GTK_CONTENT_FIT_FILL);
+        wf_view_set_fit(st->picture, GTK_CONTENT_FIT_FILL);
         gtk_window_maximize(GTK_WINDOW(st->window));
         wf_update_content_fit(st);
     }
@@ -319,6 +588,7 @@ void wf_ensure_window(App *app, const WfEvent *ev, gboolean retry) {
     st->frame_client_w = ev->cw; st->frame_client_h = ev->ch;
     st->content_w = ev->cw + MAX(0, ev->cx) + 1;
     st->content_h = ev->ch + MAX(0, ev->cy) + 1;
+    st->menu_h = MAX(0, ev->menu_h);
     st->guest_maximized = (ev->flags & WF_EVTF_MAXIMIZED) != 0;
     st->im_anchor_set = TRUE;
     st->im_ax = 24; st->im_ay = 64; st->im_ah = 20;
@@ -340,12 +610,11 @@ void wf_ensure_window(App *app, const WfEvent *ev, gboolean retry) {
         int est_h = ev->ch + MAX(0, ev->cy) + 1;
         gtk_window_set_default_size(GTK_WINDOW(w), MAX(est_w, 200), MAX(est_h, 120));
     } else {
-        gtk_window_set_default_size(GTK_WINDOW(w), MAX(ev->cw, 200), MAX(ev->ch, 120));
+        gtk_window_set_default_size(GTK_WINDOW(w), MAX(ev->cw, 200),
+                                    MAX(ev->ch + MAX(0, ev->menu_h), 120));
     }
-    GtkWidget *pic = gtk_picture_new();
+    GtkWidget *pic = wf_view_new();
     st->picture = pic;
-    gtk_picture_set_can_shrink(GTK_PICTURE(pic), TRUE);
-    gtk_picture_set_content_fit(GTK_PICTURE(pic), GTK_CONTENT_FIT_FILL);
     gtk_widget_set_hexpand(pic, TRUE);
     gtk_widget_set_vexpand(pic, TRUE);
     gtk_widget_set_focusable(pic, TRUE);
@@ -358,6 +627,8 @@ void wf_ensure_window(App *app, const WfEvent *ev, gboolean retry) {
 
     g_signal_connect(w, "notify::default-width", G_CALLBACK(on_default_size_notify), st);
     g_signal_connect(w, "notify::default-height", G_CALLBACK(on_default_size_notify), st);
+    g_signal_connect(w, "notify::maximized", G_CALLBACK(on_host_state_notify), st);
+    g_signal_connect(w, "notify::fullscreened", G_CALLBACK(on_host_state_notify), st);
     g_signal_connect(w, "close-request", G_CALLBACK(on_close_request), st);
     g_signal_connect(w, "map", G_CALLBACK(on_map_cb), st);
 
@@ -397,6 +668,7 @@ void wf_ensure_window(App *app, const WfEvent *ev, gboolean retry) {
     g_signal_connect(sc, "scroll", G_CALLBACK(on_scroll), st);
     gtk_widget_add_controller(pic, sc);
 
+    apply_window_app_identity(app, st, ev->pid);
     gtk_window_present(GTK_WINDOW(w));
     wf_app_command(app, WF_CMD_CAPTURE_START, wid, 0, 0, 0, 0);
 
@@ -444,19 +716,25 @@ void wf_handle_window_update(App *app, const WfEvent *ev) {
     st->ev = *ev;
     int old_cw = st->cw, old_ch = st->ch;
     int old_content_w = st->content_w, old_content_h = st->content_h;
+    int old_menu_h = st->menu_h;
     st->cw = ev->cw;
     st->ch = ev->ch;
+    st->menu_h = MAX(0, ev->menu_h);
     gboolean minimized = (ev->flags & WF_EVTF_MINIMIZED) != 0;
-    if (app->windows_titlebar) {
-        if (minimized && !st->guest_minimized) {
-            st->guest_minimized = TRUE;
-            wf_client_log("guest minimized %#llx -> minimizing Linux window", (unsigned long long)wid);
-            gtk_window_minimize(GTK_WINDOW(st->window));
-        } else if (!minimized) {
-            st->guest_minimized = FALSE;
-        }
+    if (minimized && !st->guest_minimized) {
+        st->guest_minimized = TRUE;
+        wf_client_log("guest minimized %#llx -> minimizing Linux window", (unsigned long long)wid);
+        wf_app_command(app, WF_CMD_CAPTURE_STOP, wid, 0, 0, 0, 0);
+        gtk_window_minimize(GTK_WINDOW(st->window));
+    } else if (!minimized && st->guest_minimized) {
+        st->guest_minimized = FALSE;
+        wf_client_log("guest restored %#llx -> restoring Linux window", (unsigned long long)wid);
+        wf_app_command(app, WF_CMD_CAPTURE_START, wid, 0, 0, 0, 0);
+        gtk_window_unminimize(GTK_WINDOW(st->window));
+        gtk_window_present(GTK_WINDOW(st->window));
     }
     gboolean maximized = (ev->flags & WF_EVTF_MAXIMIZED) != 0;
+    if (maximized) st->guest_maximize_pending = FALSE;
     if (maximized != st->guest_maximized) wf_set_guest_maximized(st, maximized);
     if (app->windows_titlebar) {
         st->frame_cx = ev->cx; st->frame_cy = ev->cy;
@@ -473,10 +751,13 @@ void wf_handle_window_update(App *app, const WfEvent *ev) {
     if (old_cw != st->cw || old_ch != st->ch)
         wf_client_log("guest client %#llx: %dx%d -> %dx%d", (unsigned long long)wid,
                       old_cw, old_ch, st->cw, st->ch);
-    if (old_cw != st->cw || old_ch != st->ch || old_content_w != st->content_w || old_content_h != st->content_h) {
-        if (st->guest_maximized) wf_update_content_fit(st);
+    if (old_cw != st->cw || old_ch != st->ch || old_menu_h != st->menu_h ||
+        old_content_w != st->content_w || old_content_h != st->content_h) {
+        wf_update_content_fit(st);
         wf_apply_im_anchor(st, "resize");
         wf_win_geometry_changed(st, "event");
+    } else if (st->guest_maximized) {
+        wf_update_content_fit(st);
     }
     wf_update_im_anchor_from_event(st, ev);
 }
@@ -507,9 +788,10 @@ static gboolean window_to_guest_mouse(WinState *st, double x, double y, int *gx,
         *gy = (int)lround(fy) - st->frame_cy;
         return TRUE;
     }
-    int tx = (int)(x * st->cw / pw), ty = (int)(y * st->ch / ph);
-    if (tx < 0 || ty < 0 || tx >= st->cw || ty >= st->ch) return FALSE;
-    *gx = tx; *gy = ty;
+    int dh = st->ch + MAX(0, st->menu_h);
+    int tx = (int)(x * st->cw / pw), ty = (int)(y * dh / ph);
+    if (tx < 0 || ty < 0 || tx >= st->cw || ty >= dh) return FALSE;
+    *gx = tx; *gy = ty - MAX(0, st->menu_h);
     return TRUE;
 }
 
@@ -567,7 +849,7 @@ static void begin_host_drag(WinState *st) {
     st->host_align_active = FALSE;
     st->host_align_attempts = 0;
     st->pending_active = FALSE;
-    gtk_picture_set_content_fit(GTK_PICTURE(st->picture), GTK_CONTENT_FIT_FILL);
+    wf_view_set_fit(st->picture, GTK_CONTENT_FIT_FILL);
     if (st->settle_timeout) { g_source_remove(st->settle_timeout); st->settle_timeout = 0; }
     if (st->drag_timeout) { g_source_remove(st->drag_timeout); st->drag_timeout = 0; }
     st->drag_timeout = g_timeout_add(260, drag_timeout_cb, st);
@@ -631,8 +913,9 @@ static void on_click(GtkGestureClick *gesture, int n_press, double x, double y, 
         }
     } else if (b == 1) {
         int pw = gtk_widget_get_width(st->picture), ph = gtk_widget_get_height(st->picture);
+        int dh = st->ch + MAX(0, st->menu_h);
         int gx2 = pw > 0 ? (int)lround(x * st->cw / pw) : (int)x;
-        int gy2 = ph > 0 ? (int)lround(y * st->ch / ph) : (int)y;
+        int gy2 = ph > 0 ? (int)lround(y * dh / ph) - MAX(0, st->menu_h) : (int)y;
         wf_set_im_anchor(st, gx2, gy2, 20, "click");
     }
     wf_push_input_mouse_button(&st->app->gm, st->wid, b, TRUE);

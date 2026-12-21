@@ -7,6 +7,7 @@
 #include <dxgi.h>
 #include <dwmapi.h>
 #include <psapi.h>
+#include <winver.h>
 #include <roapi.h>
 #include <winstring.h>
 #include <inspectable.h>
@@ -140,10 +141,43 @@ static bool input_pop(WfInputEvent& out) {
 // returns seq on success, 0 on drop
 static uint32_t frame_push(uint64_t hwnd, const uint8_t* pixels, uint32_t w, uint32_t h,
                            uint32_t content_w, uint32_t content_h,
-                           const RECT& wrext, const RECT& crect, uint32_t cx, uint32_t cy) {
+                           const RECT& wrext, const RECT& crect, uint32_t cx, uint32_t cy,
+                           int32_t vis_x, int32_t vis_y, int32_t tex_x, int32_t tex_y,
+                           int32_t menu_h) {
     EnterCriticalSection(&g_frame_cs);
     uint32_t seq = 0;
     uint32_t len = w * h * 4;
+    // WGC renders the visible window content inset inside the outer-rect texture
+    // (transparent padding is alpha 0; the inset depends on DWM maximized/normal borders and
+    // the maximized bottom strip can be clipped). Find the full opaque alpha bounding box from
+    // the four edges (only padding-sized scans) so crops are pixel-exact in all window states.
+    int32_t bx0 = 0, by0 = 0, bx1 = (int32_t)w, by1 = (int32_t)h;
+    {
+        auto row_opaque = [&](int32_t y) {
+            const uint8_t* row = pixels + (size_t)y * w * 4;
+            for (uint32_t x = 0; x < w; ++x) if (row[(size_t)x * 4 + 3] != 0) return true;
+            return false;
+        };
+        int32_t top = 0;
+        while (top < (int32_t)h && !row_opaque(top)) ++top;
+        if (top < (int32_t)h) {
+            int32_t bot = (int32_t)h - 1;
+            while (bot > top && !row_opaque(bot)) --bot;
+            auto col_opaque = [&](int32_t x) {
+                for (int32_t y = top; y <= bot; ++y)
+                    if (pixels[((size_t)y * w + (size_t)x) * 4 + 3] != 0) return true;
+                return false;
+            };
+            int32_t left = 0;
+            while (left < (int32_t)w && !col_opaque(left)) ++left;
+            int32_t right = (int32_t)w - 1;
+            while (right > left && !col_opaque(right)) --right;
+            if (left <= right) { bx0 = left; by0 = top; bx1 = right + 1; by1 = bot + 1; }
+        }
+    }
+    int32_t ox = bx0, oy = by0;
+    int32_t bbox_w = std::max<int32_t>(1, bx1 - bx0);
+    int32_t bbox_h = std::max<int32_t>(1, by1 - by0);
     uint64_t fh = g_ctl->frame_head, ft = g_ctl->frame_tail;
     uint64_t dh = g_ctl->data_head, dt = g_ctl->data_tail;
     uint64_t data_free = (uint64_t)WF_DATA_SIZE - (dh - dt);
@@ -156,12 +190,26 @@ static uint32_t frame_push(uint64_t hwnd, const uint8_t* pixels, uint32_t w, uin
         InterlockedExchange64((volatile LONG64*)&g_ctl->data_head, (LONG64)(dh + len));
         WfFrameDesc d{};
         d.type = WF_FRAME_FULL; d.format = WF_FMT_BGRA8; d.window_id = hwnd;
+        (void)content_w; (void)content_h;
         d.seq = (uint32_t)(fh + 1); d.width = w; d.height = h;
-        d.content_w = content_w; d.content_h = content_h;
+        d.content_w = (uint32_t)bbox_w; d.content_h = (uint32_t)bbox_h;
         d.data_off = off; d.data_len = len;
         d.wx = wrext.left; d.wy = wrext.top; d.ww = wrext.right - wrext.left; d.wh = wrext.bottom - wrext.top;
         d.cx = (int32_t)cx; d.cy = (int32_t)cy; d.cw = (int32_t)crect.right; d.ch = (int32_t)crect.bottom;
         d.timestamp_ms = GetTickCount64();
+        (void)vis_x; (void)vis_y;
+        d.vis_x = ox; d.vis_y = oy; d.tex_x = tex_x; d.tex_y = tex_y;
+        int32_t kmh = std::max<int32_t>(0, std::min<int32_t>(menu_h, (int32_t)cy));
+        d.def_x = ox + (int32_t)cx;
+        d.def_y = oy + (int32_t)cy - kmh;
+        int32_t def_w = (int32_t)crect.right;
+        int32_t avail_w = (ox + bbox_w) - d.def_x;
+        if (avail_w > 0 && def_w > avail_w) def_w = avail_w;
+        d.def_w = std::max<int32_t>(1, def_w);
+        int32_t def_h = (int32_t)crect.bottom + kmh;
+        int32_t avail_h = (oy + bbox_h) - d.def_y;
+        if (avail_h > 0 && def_h > avail_h) def_h = avail_h;
+        d.def_h = def_h;
         uint8_t* dst = g_buf + WF_FRAME_OFF + (fh % WF_FRAME_CAP) * WF_FRAME_SIZE;
         memcpy(dst, &d, WF_FRAME_SIZE);
         MemoryBarrier();
@@ -185,6 +233,8 @@ struct WinInfo {
     UINT dpi = 96;
     RECT caret{0, 0, 0, 0};   /* text caret rect in client coords */
     bool has_caret = false;
+    int menu_h = 0;           /* Windows menu-bar height (visible-frame coords) */
+    int missing_count = 0;    /* grace counter for transient disappearance during minimize/restore */
 };
 
 static std::map<HWND, WinInfo> g_wins;
@@ -200,8 +250,21 @@ static bool excluded_class(const std::wstring& cls) {
     return false;
 }
 
+static int query_menu_height(HWND hwnd, const RECT& fb, const POINT& cp) {
+    if (!GetMenu(hwnd)) return 0;
+    MENUBARINFO mbi{};
+    mbi.cbSize = sizeof(mbi);
+    if (!GetMenuBarInfo(hwnd, OBJID_MENU, 0, &mbi)) return 0;
+    if (mbi.rcBar.bottom <= mbi.rcBar.top) return 0;
+    int total = cp.y - fb.top;
+    int mh = cp.y - mbi.rcBar.top;
+    if (mh <= 0 || total <= 0 || mh > total) return 0;
+    return mh;
+}
+
 static bool get_window_info(HWND hwnd, WinInfo& wi) {
     if (!IsWindow(hwnd) || !IsWindowVisible(hwnd)) return false;
+    const bool minimized = IsIconic(hwnd) != FALSE;
     wchar_t cls[256] = {0}; GetClassNameW(hwnd, cls, 256);
     std::wstring wcls(cls);
     if (excluded_class(wcls)) return false;
@@ -222,10 +285,14 @@ static bool get_window_info(HWND hwnd, WinInfo& wi) {
     if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return false;
     RECT r{}; GetWindowRect(hwnd, &r);
     int rw = r.right - r.left, rh = r.bottom - r.top;
-    // Menu popups can be as small as a single item; regular top-level windows are larger.
-    if (rw < (is_menu ? 20 : 80) || rh < (is_menu ? 12 : 60)) return false;
+    // Minimized windows live at -32000,-32000 with a tiny icon-sized rect; keep them in the
+    // watcher (with cached restored geometry) instead of treating them as removed.
+    if (!minimized) {
+        // Menu popups can be as small as a single item; regular top-level windows are larger.
+        if (rw < (is_menu ? 20 : 80) || rh < (is_menu ? 12 : 60)) return false;
+    }
     RECT cr{}; GetClientRect(hwnd, &cr);
-    if (cr.right < (is_menu ? 10 : 40) || cr.bottom < (is_menu ? 10 : 40)) return false;
+    if (!minimized && (cr.right < (is_menu ? 10 : 40) || cr.bottom < (is_menu ? 10 : 40))) return false;
     POINT p{0, 0}; ClientToScreen(hwnd, &p);
     DWORD pid = 0; GetWindowThreadProcessId(hwnd, &pid);
     if (pid == GetCurrentProcessId()) return false;
@@ -235,6 +302,7 @@ static bool get_window_info(HWND hwnd, WinInfo& wi) {
     RECT fb{};
     if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &fb, sizeof(fb)))) fb = r;
     wi.rect = r; wi.frame_origin = {fb.left, fb.top}; wi.client_origin = p; wi.cw = cr.right; wi.ch = cr.bottom;
+    wi.menu_h = query_menu_height(hwnd, fb, p);
     // Text caret rect (client coords) for positioning the host IME candidate window.
     // GUITHREADINFO.rcCaret is in client coordinates of gti.hwndCaret (often a child EDIT/RichEdit
     // control), not screen coordinates. Map it to this top-level window's client coordinates.
@@ -278,6 +346,7 @@ static void fill_event(WfEvent& e, uint32_t type, const WinInfo& w, uint32_t ext
     e.wx = w.rect.left; e.wy = w.rect.top; e.ww = w.rect.right - w.rect.left; e.wh = w.rect.bottom - w.rect.top;
     e.cx = w.client_origin.x - w.frame_origin.x; e.cy = w.client_origin.y - w.frame_origin.y;
     e.cw = w.cw; e.ch = w.ch;
+    e.menu_h = w.menu_h;
     e.dpi = w.dpi;
     if (w.has_caret) {
         e.caret_x = w.caret.left; e.caret_y = w.caret.top;
@@ -317,6 +386,7 @@ static std::map<HWND, std::shared_ptr<CaptureTask>> g_caps;
 static CRITICAL_SECTION g_caps_cs;
 
 static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task);
+static void capture_gdi_fallback(HWND hwnd, std::shared_ptr<CaptureTask> task, bool zoom_only);
 
 static void start_capture(HWND hwnd) {
     EnterCriticalSection(&g_caps_cs);
@@ -463,25 +533,29 @@ static void handle_input(const WfInputEvent& ev) {
     }
 }
 
-// ------------------------------------------------------------------ GDI fallback for popup menus
-// WGC CreateForWindow rejects Win32 #32768 menu popup windows (E_INVALIDARG). They are small,
-// short-lived and composited on screen, so capture the visible frame rect via a DIB section + BitBlt.
-static void capture_gdi_fallback(HWND hwnd, std::shared_ptr<CaptureTask> task) {
-    HDC screen = GetDC(nullptr);
-    HDC mem = CreateCompatibleDC(screen);
+// ------------------------------------------------------------------ single-window GDI fallback (PrintWindow)
+// Used for Win32 menu popups (WGC CreateForWindow rejects #32768) and for maximized windows where
+// Win10 WGC clips a few rows at the bottom. PrintWindow renders just the target HWND (no screen
+// grab, no occlusion / duplicate dialogs) into a WR-sized DIB with the visible frame inset fb-wr.
+static void capture_gdi_fallback(HWND hwnd, std::shared_ptr<CaptureTask> task, bool zoom_only = false) {
+    HDC ref = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(ref);
     HBITMAP dib = nullptr, old_dib = nullptr; uint8_t* dib_bits = nullptr;
     int width = 0, height = 0;
     std::vector<uint8_t> prev, cur;
     uint32_t sent = 0, dropped = 0;
     ULONGLONG last_sent = 0, t_start = GetTickCount64();
-    logmsg("capture gdi fallback start hwnd=%p", (void*)hwnd);
+    logmsg("capture printwindow start hwnd=%p zoom_only=%d", (void*)hwnd, zoom_only ? 1 : 0);
     while (!task->stop) {
         if (!IsWindow(hwnd) || !IsWindowVisible(hwnd)) break;
+        if (zoom_only && !IsZoomed(hwnd)) break;
         RECT wr{}; GetWindowRect(hwnd, &wr);
         RECT fb{};
         if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &fb, sizeof(fb)))) fb = wr;
-        int w = fb.right - fb.left, h = fb.bottom - fb.top;
-        if (w <= 0 || h <= 0) { Sleep(8); continue; }
+        int w = wr.right - wr.left, h = wr.bottom - wr.top;
+        int vx = fb.left - wr.left, vy = fb.top - wr.top;
+        int vw = fb.right - fb.left, vh = fb.bottom - fb.top;
+        if (w <= 0 || h <= 0 || vw <= 0 || vh <= 0) { Sleep(8); continue; }
         if (w != width || h != height || !dib) {
             if (dib) {
                 if (old_dib) SelectObject(mem, old_dib);
@@ -496,12 +570,22 @@ static void capture_gdi_fallback(HWND hwnd, std::shared_ptr<CaptureTask> task) {
             prev.clear();
         }
         if (!dib || !dib_bits) { Sleep(8); continue; }
-        BOOL ok = BitBlt(mem, 0, 0, width, height, screen, fb.left, fb.top, SRCCOPY | CAPTUREBLT);
+        BOOL ok = PrintWindow(hwnd, mem, 2 /* PW_RENDERFULLCONTENT */);
+        if (!ok) ok = PrintWindow(hwnd, mem, 0);
         if (ok) {
-            const size_t n = (size_t)width * height * 4;
+            const size_t row_bytes = (size_t)width * 4;
+            const size_t n = row_bytes * (size_t)height;
             if (cur.size() != n) cur.resize(n);
-            memcpy(cur.data(), dib_bits, n);
-            for (size_t i = 3; i < n; i += 4) cur[i] = 255; // GDI leaves alpha 0; force opaque
+            // Mask alpha to the visible-frame rectangle so frame_push derives the exact visible crop.
+            for (int y = 0; y < height; ++y) {
+                const uint8_t* src = dib_bits + (size_t)y * row_bytes;
+                uint8_t* dst = cur.data() + (size_t)y * row_bytes;
+                memcpy(dst, src, row_bytes);
+                bool inside_y = (y >= vy && y < vy + vh);
+                for (int x = 0; x < width; ++x) {
+                    dst[(size_t)x * 4 + 3] = (inside_y && x >= vx && x < vx + vw) ? 255 : 0;
+                }
+            }
             ULONGLONG now = GetTickCount64();
             bool changed = prev.empty() || memcmp(cur.data(), prev.data(), n) != 0;
             bool force = task->force.load() && !prev.empty();
@@ -509,8 +593,10 @@ static void capture_gdi_fallback(HWND hwnd, std::shared_ptr<CaptureTask> task) {
                 RECT cr{}; GetClientRect(hwnd, &cr);
                 POINT cp{0, 0}; ClientToScreen(hwnd, &cp);
                 uint32_t cx = (uint32_t)(cp.x - fb.left), cy = (uint32_t)(cp.y - fb.top);
+                int32_t mh = query_menu_height(hwnd, fb, cp);
                 uint32_t seq = frame_push((uint64_t)(uintptr_t)hwnd, cur.data(), (uint32_t)width, (uint32_t)height,
-                                          (uint32_t)width, (uint32_t)height, wr, cr, cx, cy);
+                                          (uint32_t)vw, (uint32_t)vh, wr, cr, cx, cy,
+                                          0, 0, fb.left, fb.top, mh);
                 if (seq) {
                     task->force = false;
                     prev.swap(cur);
@@ -522,20 +608,29 @@ static void capture_gdi_fallback(HWND hwnd, std::shared_ptr<CaptureTask> task) {
         }
         Sleep(8);
     }
-    logmsg("capture gdi fallback stopped hwnd=%p sent=%u dropped=%u elapsed_ms=%llu", (void*)hwnd, sent, dropped,
+    logmsg("capture printwindow stopped hwnd=%p sent=%u dropped=%u elapsed_ms=%llu", (void*)hwnd, sent, dropped,
            (unsigned long long)(GetTickCount64() - t_start));
     if (dib) {
         if (old_dib) SelectObject(mem, old_dib);
         DeleteObject(dib);
     }
     if (mem) DeleteDC(mem);
-    if (screen) ReleaseDC(nullptr, screen);
+    if (ref) ReleaseDC(nullptr, ref);
 }
 
 // ------------------------------------------------------------------ WGC capture thread
 static constexpr INT32 kPoolBuffers = 4; // more than 2 avoids WGC half-rate starvation on Win10
 static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task) {
     RoInitialize(RO_INIT_MULTITHREADED);
+    if (!task->stop && IsWindow(hwnd) && IsWindowVisible(hwnd) && IsZoomed(hwnd)) {
+        capture_gdi_fallback(hwnd, task, true);
+        if (!task->stop && IsWindow(hwnd) && IsWindowVisible(hwnd)) {
+            capture_thread(hwnd, task);
+            return;
+        }
+        capture_done(hwnd, task.get());
+        return;
+    }
     HRESULT hr = S_OK;
     ID3D11Device* d3d = nullptr; ID3D11DeviceContext* ctx = nullptr; D3D_FEATURE_LEVEL fl{};
     UINT cflags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
@@ -628,6 +723,7 @@ static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task) {
     if (FAILED(hr) || !session) { fail("StartCapture", hr); pool->Release(); item->Release(); interop->Release(); insp->Release(); ctx->Release(); d3d->Release(); capture_done(hwnd, task.get()); return; }
     logmsg("capture started hwnd=%p size=%dx%d", (void*)hwnd, (int)sz.Width, (int)sz.Height);
     SizeInt32 pool_sz = sz;
+    SizeInt32 logged_cs{-1, -1};
 
     ID3D11Texture2D* staging = nullptr;
     std::vector<uint8_t> cur, prev;
@@ -643,6 +739,7 @@ static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task) {
 
     while (!task->stop) {
         if (!IsWindow(hwnd) || !IsWindowVisible(hwnd)) break;
+        if (IsZoomed(hwnd)) break; // maximized windows use single-window PrintWindow (full bottom rows)
         // A window resize changes the WGC item size. The existing frame pool keeps its old
         // dimensions (and stops delivering usable frames) until Recreate() is called.
         SizeInt32 isz{};
@@ -662,6 +759,11 @@ static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task) {
         if (FAILED(hr) || !frame) { Sleep(1); continue; }
         ++seen_frames;
         SizeInt32 cs{}; frame->get_ContentSize(&cs);
+        if (cs.Width != logged_cs.Width || cs.Height != logged_cs.Height) {
+            logged_cs = cs;
+            logmsg("capture hwnd=%p frame content size=%dx%d item=%dx%d tex=%dx%d", (void*)hwnd,
+                   (int)cs.Width, (int)cs.Height, (int)pool_sz.Width, (int)pool_sz.Height, width, height);
+        }
         IDirect3DSurface* surf = nullptr;
         hr = frame->get_Surface(&surf);
         if (SUCCEEDED(hr) && surf) {
@@ -724,11 +826,21 @@ static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task) {
                                 if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &fb, sizeof(fb)))) fb = wr;
                                 POINT cp{0, 0}; ClientToScreen(hwnd, &cp);
                                 RECT cr{}; GetClientRect(hwnd, &cr);
+                                // The WGC frame surface is outer-rect sized, but the visible window
+                                // content is rendered into its top-left corner at (0,0) with size fb;
+                                // the unused right/bottom strip can be black. Crop at (0,0) and express
+                                // client offset relative to fb so titlebar/default modes align exactly.
                                 uint32_t cx = (uint32_t)(cp.x - fb.left), cy = (uint32_t)(cp.y - fb.top);
-                                uint32_t cw_vis = (cs.Width > 0 && cs.Height > 0) ? (uint32_t)cs.Width : (uint32_t)width;
-                                uint32_t ch_vis = (cs.Width > 0 && cs.Height > 0) ? (uint32_t)cs.Height : (uint32_t)height;
+                                int32_t vis_x = 0, vis_y = 0;
+                                uint32_t cw_vis = (uint32_t)std::max<LONG>(1, fb.right - fb.left);
+                                uint32_t ch_vis = (uint32_t)std::max<LONG>(1, fb.bottom - fb.top);
+                                if (cw_vis > (uint32_t)width || ch_vis > (uint32_t)height) {
+                                    if (cs.Width > 0 && cs.Height > 0) { cw_vis = (uint32_t)cs.Width; ch_vis = (uint32_t)cs.Height; }
+                                    else { cw_vis = (uint32_t)width; ch_vis = (uint32_t)height; }
+                                }
+                                int32_t mh = query_menu_height(hwnd, fb, cp);
                                 uint32_t seq = frame_push((uint64_t)(uintptr_t)hwnd, cur.data(), (uint32_t)width, (uint32_t)height,
-                                                          cw_vis, ch_vis, wr, cr, cx, cy);
+                                                          cw_vis, ch_vis, wr, cr, cx, cy, vis_x, vis_y, fb.left, fb.top, mh);
                                 if (seq) {
                                     task->force = false;
                                     prev.swap(cur);
@@ -776,6 +888,13 @@ static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task) {
     if (insp) insp->Release();
     if (ctx) ctx->Release();
     if (d3d) d3d->Release();
+    if (!task->stop && IsWindow(hwnd) && IsWindowVisible(hwnd) && IsZoomed(hwnd)) {
+        capture_gdi_fallback(hwnd, task, true);
+        if (!task->stop && IsWindow(hwnd) && IsWindowVisible(hwnd)) {
+            capture_thread(hwnd, task);
+            return;
+        }
+    }
     capture_done(hwnd, task.get());
 }
 
@@ -785,6 +904,159 @@ static BOOL CALLBACK enum_windows_cb(HWND hwnd, LPARAM lp) {
     WinInfo wi{};
     if (get_window_info(hwnd, wi)) vec->push_back(wi);
     return TRUE;
+}
+
+// ------------------------------------------------------------------ per-app identity + icon for Linux desktop
+// Writes D:\winferry\run\apps\<pid>.meta (UTF-8 name/id) and <pid>.icon (raw 32-bit BGRA with a tiny
+// header). The Linux client reads them via QGA and creates a matching .desktop file + icon so the
+// GNOME/Wayland taskbar shows the Windows application's own name and icon (per xdg_toplevel app_id).
+static std::map<DWORD, bool> g_app_files_done;
+
+static std::wstring app_exe_path(DWORD pid) {
+    HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hp) return L"";
+    wchar_t buf[1024]; DWORD n = 1024;
+    BOOL ok = QueryFullProcessImageNameW(hp, 0, buf, &n);
+    CloseHandle(hp);
+    return ok ? std::wstring(buf, n) : L"";
+}
+
+static std::wstring path_stem(const std::wstring& path) {
+    size_t a = path.find_last_of(L"\\/");
+    std::wstring base = (a == std::wstring::npos) ? path : path.substr(a + 1);
+    size_t dot = base.find_last_of(L'.');
+    if (dot != std::wstring::npos && dot > 0) base = base.substr(0, dot);
+    return base;
+}
+
+static std::wstring app_file_description(const std::wstring& path, const std::wstring& fallback) {
+    DWORD dummy = 0;
+    DWORD sz = GetFileVersionInfoSizeW(path.c_str(), &dummy);
+    if (!sz) return fallback;
+    std::vector<uint8_t> buf(sz);
+    if (!GetFileVersionInfoW(path.c_str(), 0, sz, buf.data())) return fallback;
+    struct LangCp { WORD lang, cp; };
+    LangCp* tr = nullptr; UINT tl = 0;
+    if (VerQueryValueW(buf.data(), L"\\VarFileInfo\\Translation", (void**)&tr, &tl) && tr && tl >= sizeof(LangCp)) {
+        wchar_t sub[96];
+        swprintf(sub, 96, L"\\StringFileInfo\\%04x%04x\\FileDescription", tr[0].lang, tr[0].cp);
+        wchar_t* desc = nullptr; UINT dl = 0;
+        if (VerQueryValueW(buf.data(), sub, (void**)&desc, &dl) && desc && dl) {
+            std::wstring out(desc);
+            // trim whitespace/control newlines
+            size_t s0 = out.find_first_not_of(L" \t\r\n");
+            size_t s1 = out.find_last_not_of(L" \t\r\n");
+            if (s0 != std::wstring::npos && s1 >= s0) out = out.substr(s0, s1 - s0 + 1);
+            if (!out.empty()) return out;
+        }
+    }
+    return fallback;
+}
+
+static bool write_file_atomic(const wchar_t* path, const void* data, size_t len) {
+    std::wstring tmp = std::wstring(path) + L".tmp";
+    FILE* f = _wfopen(tmp.c_str(), L"wb");
+    if (!f) return false;
+    bool ok = fwrite(data, 1, len, f) == len;
+    fclose(f);
+    if (!ok) { DeleteFileW(tmp.c_str()); return false; }
+    return MoveFileExW(tmp.c_str(), path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+}
+
+static bool write_icon_file(const std::wstring& exe, const std::wstring& out_path) {
+    HICON hicon = nullptr;
+    UINT got = 0;
+    typedef UINT (WINAPI *PrivateExtractIconsW_t)(LPCWSTR, int, int, int, HICON*, UINT*, UINT, UINT);
+    static auto priv = (PrivateExtractIconsW_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "PrivateExtractIconsW");
+    if (priv) got = priv(exe.c_str(), 0, 64, 64, &hicon, nullptr, 1, 0);
+    if ((!got || !hicon) && ExtractIconExW(exe.c_str(), 0, &hicon, nullptr, 1) > 0) got = 1;
+    if (!got || !hicon) return false;
+    ICONINFO ii{};
+    bool ok = false;
+    if (GetIconInfo(hicon, &ii)) {
+        HBITMAP hbmColor = ii.hbmColor, hbmMask = ii.hbmMask;
+        if (hbmColor) {
+            BITMAP bm{};
+            GetObjectW(hbmColor, sizeof(bm), &bm);
+            int w = bm.bmWidth, h = bm.bmHeight;
+            if (w > 0 && h > 0 && w <= 256 && h <= 256) {
+                BITMAPINFO bmi{};
+                bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bmi.bmiHeader.biWidth = w; bmi.bmiHeader.biHeight = -h;
+                bmi.bmiHeader.biPlanes = 1; bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+                std::vector<uint8_t> px((size_t)w * h * 4, 0);
+                HDC dc = CreateCompatibleDC(nullptr);
+                int lines = dc ? GetDIBits(dc, hbmColor, 0, h, px.data(), &bmi, DIB_RGB_COLORS) : 0;
+                bool has_alpha = false;
+                for (size_t i = 3; i < px.size(); i += 4) if (px[i]) { has_alpha = true; break; }
+                if (lines > 0 && !has_alpha) {
+                    bool mask_ok = false;
+                    if (hbmMask) {
+                        size_t stride = (size_t)(((w + 31) / 32) * 4);
+                        std::vector<uint8_t> mask(stride * (size_t)h, 0);
+                        BITMAPINFO mi{};
+                        mi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                        mi.bmiHeader.biWidth = w; mi.bmiHeader.biHeight = -h;
+                        mi.bmiHeader.biPlanes = 1; mi.bmiHeader.biBitCount = 1;
+                        mi.bmiHeader.biCompression = BI_RGB;
+                        if (GetDIBits(dc, hbmMask, 0, h, mask.data(), &mi, DIB_RGB_COLORS) > 0) {
+                            mask_ok = true;
+                            for (int y = 0; y < h; ++y)
+                                for (int x = 0; x < w; ++x) {
+                                    int bit = (mask[(size_t)y * stride + (size_t)(x / 8)] >> (7 - (x % 8))) & 1;
+                                    px[((size_t)y * w + x) * 4 + 3] = bit ? 0 : 255;
+                                }
+                        }
+                    }
+                    if (!mask_ok)
+                        for (size_t i = 3; i < px.size(); i += 4) px[i] = 255;
+                }
+                if (dc) DeleteDC(dc);
+                if (lines > 0) {
+                    struct IconHdr { char magic[8]; uint32_t w, h; } hdr;
+                    memcpy(hdr.magic, "WFICON1", 8); hdr.w = (uint32_t)w; hdr.h = (uint32_t)h;
+                    std::vector<uint8_t> file(sizeof(hdr) + px.size());
+                    memcpy(file.data(), &hdr, sizeof(hdr));
+                    memcpy(file.data() + sizeof(hdr), px.data(), px.size());
+                    ok = write_file_atomic(out_path.c_str(), file.data(), file.size());
+                }
+            }
+        }
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+    }
+    DestroyIcon(hicon);
+    return ok;
+}
+
+static void ensure_app_files(DWORD pid) {
+    if (!pid) return;
+    if (g_app_files_done.count(pid)) return;
+    g_app_files_done[pid] = true;
+    std::wstring exe = app_exe_path(pid);
+    if (exe.empty()) return;
+    std::wstring stem = path_stem(exe);
+    std::wstring disp = app_file_description(exe, stem);
+    std::string stem_u = to_utf8(stem), disp_u = to_utf8(disp);
+    std::string id = "winferry-";
+    for (unsigned char c : stem_u) {
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) id.push_back((char)c);
+        else if (id.empty() || id.back() != '-') id.push_back('-');
+    }
+    while (!id.empty() && id.back() == '-') id.pop_back();
+    if (id == "winferry-") id += "app";
+    for (char& c : disp_u) if ((unsigned char)c < 0x20) c = ' ';
+    ensure_dir(L"D:\\winferry\\run\\apps");
+    wchar_t meta_path[512], icon_path[512];
+    swprintf(meta_path, 512, L"D:\\winferry\\run\\apps\\%lu.meta", (unsigned long)pid);
+    swprintf(icon_path, 512, L"D:\\winferry\\run\\apps\\%lu.icon", (unsigned long)pid);
+    std::string meta = "name=" + disp_u + "\nid=" + id + "\n";
+    write_file_atomic(meta_path, meta.data(), meta.size());
+    bool icon_ok = write_icon_file(exe, icon_path);
+    logmsg("app identity pid=%lu exe=%s name=%s id=%s icon=%d", (unsigned long)pid,
+           stem_u.c_str(), disp_u.c_str(), id.c_str(), icon_ok ? 1 : 0);
 }
 
 static void watcher_thread() {
@@ -797,6 +1069,14 @@ static void watcher_thread() {
             bool found = false;
             for (auto& w : cur) if (w.hwnd == it->first) { found = true; break; }
             if (!found) {
+                // During ShowWindow(SW_RESTORE) a minimized window can briefly vanish from
+                // EnumWindows / IsWindowVisible. Give minimized windows a short grace period so
+                // the host window is unminimized in place instead of destroyed and recreated.
+                if ((it->second.flags & WF_EVTF_MINIMIZED) && it->second.missing_count < 15) {
+                    it->second.missing_count++;
+                    ++it;
+                    continue;
+                }
                 WinInfo old = it->second;
                 it = g_wins.erase(it);
                 push_remove(old.hwnd, &old);
@@ -808,6 +1088,8 @@ static void watcher_thread() {
         for (auto& w : cur) {
             auto it = g_wins.find(w.hwnd);
             if (it == g_wins.end()) {
+                if (w.flags & WF_EVTF_MINIMIZED) continue; // don't create host windows for initially minimized apps
+                ensure_app_files(w.pid);
                 g_wins[w.hwnd] = w;
                 WfEvent e; fill_event(e, WF_EVT_WINDOW_ADD, w);
                 evt_push(e);
@@ -817,11 +1099,20 @@ static void watcher_thread() {
                        (int)(w.rect.right - w.rect.left), (int)(w.rect.bottom - w.rect.top));
             } else {
                 WinInfo& o = it->second;
+                o.missing_count = 0;
+                if (w.flags & WF_EVTF_MINIMIZED) {
+                    // Minimized rects are (-32000,-32000,160x28); keep the last valid geometry so
+                    // the host window simply iconifies and restores to the right size.
+                    w.rect = o.rect; w.frame_origin = o.frame_origin;
+                    w.client_origin = o.client_origin; w.cw = o.cw; w.ch = o.ch;
+                    w.caret = o.caret; w.has_caret = o.has_caret; w.dpi = o.dpi; w.menu_h = o.menu_h;
+                }
                 bool caret_changed = o.has_caret != w.has_caret ||
                     (w.has_caret && memcmp(&o.caret, &w.caret, sizeof(RECT)) != 0);
                 bool changed = o.title != w.title || memcmp(&o.rect, &w.rect, sizeof(RECT)) != 0 ||
                                o.cw != w.cw || o.ch != w.ch || o.client_origin.x != w.client_origin.x ||
-                               o.client_origin.y != w.client_origin.y || o.flags != w.flags || caret_changed;
+                               o.client_origin.y != w.client_origin.y || o.menu_h != w.menu_h ||
+                               o.flags != w.flags || caret_changed;
                 if (changed) {
                     o = w;
                     WfEvent e; fill_event(e, WF_EVT_WINDOW_UPDATE, w);
@@ -972,6 +1263,7 @@ int main(int argc, char** argv) {
     InitializeCriticalSection(&g_caps_cs);
     ensure_dir(L"D:\\winferry");
     ensure_dir(kRunDir);
+    ensure_dir(L"D:\\winferry\\run\\apps");
     ensure_dir(kLogDir);
     g_log_file = _wfopen(kLogFile, L"ab");
     if (HWND cw = GetConsoleWindow()) ShowWindow(cw, SW_HIDE);
@@ -1041,6 +1333,37 @@ int main(int argc, char** argv) {
                 case WF_CMD_WINDOW_CLOSE: if (IsWindow(hwnd)) PostMessageW(hwnd, WM_CLOSE, 0, 0); break;
                 case WF_CMD_WINDOW_MINIMIZE: if (IsWindow(hwnd)) ShowWindow(hwnd, SW_MINIMIZE); break;
                 case WF_CMD_WINDOW_FOCUS: if (IsWindow(hwnd)) force_foreground(hwnd); break;
+                case WF_CMD_WINDOW_RESTORE: {
+                    if (!IsWindow(hwnd)) break;
+                    if (IsIconic(hwnd) || IsZoomed(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+                    logmsg("window restore hwnd=%p iconic=%d zoomed=%d", (void*)hwnd,
+                           (int)(IsIconic(hwnd) != FALSE), (int)(IsZoomed(hwnd) != FALSE));
+                    WinInfo wi;
+                    if (get_window_info(hwnd, wi)) {
+                        EnterCriticalSection(&g_wins_cs);
+                        g_wins[hwnd] = wi;
+                        WfEvent ue; fill_event(ue, WF_EVT_WINDOW_UPDATE, wi);
+                        evt_push(ue);
+                        LeaveCriticalSection(&g_wins_cs);
+                    }
+                    break;
+                }
+                case WF_CMD_WINDOW_MAXIMIZE: {
+                    if (!IsWindow(hwnd)) break;
+                    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+                    ShowWindow(hwnd, SW_MAXIMIZE);
+                    logmsg("window maximize hwnd=%p iconic=%d zoomed=%d", (void*)hwnd,
+                           (int)(IsIconic(hwnd) != FALSE), (int)(IsZoomed(hwnd) != FALSE));
+                    WinInfo wi;
+                    if (get_window_info(hwnd, wi)) {
+                        EnterCriticalSection(&g_wins_cs);
+                        g_wins[hwnd] = wi;
+                        WfEvent ue; fill_event(ue, WF_EVT_WINDOW_UPDATE, wi);
+                        evt_push(ue);
+                        LeaveCriticalSection(&g_wins_cs);
+                    }
+                    break;
+                }
                 case WF_CMD_WINDOW_SET_RECT: {
                     if (!IsWindow(hwnd)) break;
                     int nx = cmd.a, ny = cmd.b, nw = cmd.c, nh = cmd.d;
