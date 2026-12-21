@@ -1,9 +1,0 @@
-notepad hwnd=000000000003043e title=无标题 - 记事本
-children:
-  child hwnd=0000000000030440 class=Edit
-  child hwnd=000000000002044e class=msctls_statusbar32
-chosen child class=Edit hwnd=0000000000030440
-foreground hwnd=000000000003043e pid=5188 mypid=13092 is_notepad=1
-edit_text_len=23 text=WinFerry 中文输入测试 ABC 123
-INPUT_RESULT PASS (matched=1)
-EXIT=0 

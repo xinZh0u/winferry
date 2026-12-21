@@ -1,3 +1,11 @@
+/*
+ * Guest RAM mapping and shared-ring accessors.
+ *
+ * Mapping strategy: locate the QEMU process for the libvirt domain, request the guest RAM
+ * memfd from winferry-shm-helper over SCM_RIGHTS, load the AWE PFN table (QGA guest file,
+ * falling back to the host-side run/shm.txt), translate each 4 KiB guest-physical page to a
+ * memfd offset, and expose re-entrant helper reads/writes for the control and data rings.
+ */
 #define _GNU_SOURCE
 #include "wf_shm.h"
 #include "wf_json.h"
@@ -353,8 +361,8 @@ void wf_push_input_mouse_button(WfGuestMem *gm, uint64_t wid, int button, gboole
     wf_push_input(gm, &ev);
 }
 
-void wf_push_input_mouse_wheel(WfGuestMem *gm, uint64_t wid, int delta) {
-    WfInputEvent ev = wf_input_make(WF_INPUT_MOUSE_WHEEL, 0, wid, delta, 0, 0, 0);
+void wf_push_input_mouse_wheel(WfGuestMem *gm, uint64_t wid, int delta, uint32_t mods) {
+    WfInputEvent ev = wf_input_make(WF_INPUT_MOUSE_WHEEL, mods, wid, delta, 0, 0, 0);
     wf_push_input(gm, &ev);
 }
 

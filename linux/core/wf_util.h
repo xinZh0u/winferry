@@ -1,3 +1,9 @@
+/*
+ * Process, filesystem, logging, and text utilities shared by the Linux tools.
+ *
+ * WfCmdResult owns its stdout/stderr buffers. Subprocess execution is fork/exec without a
+ * shell; timeouts terminate the whole process group so helper children cannot linger.
+ */
 #ifndef WF_UTIL_H
 #define WF_UTIL_H
 

@@ -1,3 +1,8 @@
+/*
+ * Small strict RFC 8259 JSON reader plus lightweight typed accessors/quoting helpers.
+ * The parser is recursive-descent over an in-memory buffer; depth is bounded by the
+ * document structure and the intentional input sizes (QGA replies and app lists).
+ */
 #include "wf_json.h"
 #include <gio/gio.h>
 #include <errno.h>

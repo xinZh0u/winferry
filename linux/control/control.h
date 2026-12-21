@@ -1,3 +1,12 @@
+/*
+ * WinFerry control center shared declarations.
+ *
+ * A single GtkApplication hosts three pages (Apps, USB passthrough, Settings). Each page owns
+ * its widgets and state in Control; asynchronous refresh/launch work must marshal results back
+ * to the GTK main loop via g_idle_add()/g_main_context_invoke() before touching widgets.
+ * The forwarding client (winferry-client) is a separate process managed via PID/log files and
+ * spawned with command-line options derived from WfSettings.
+ */
 #ifndef WF_CONTROL_H
 #define WF_CONTROL_H
 
@@ -51,7 +60,7 @@ struct Control {
     GtkWidget *log_view;
     GtkTextBuffer *log_buffer;
     GtkWidget *status_label;
-    GtkWidget *forward_switch; /* GtkCheckButton main "窗口直通：开/关" */
+    GtkWidget *forward_switch; /* main "Window forwarding: on/off" toggle */
     gboolean updating_ui;
 
     /* apps page */
@@ -71,6 +80,7 @@ struct Control {
     GtkWidget *set_repo;
     GtkWidget *set_use_winferry;
     GtkWidget *set_titlebar;
+    GtkWidget *set_forward_all;
     GtkWidget *set_minimize;
 
     /* USB page (owned by usb.c) */

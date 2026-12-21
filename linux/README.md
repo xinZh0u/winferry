@@ -40,6 +40,8 @@ winferry-client --match notepad --domain win10-phys --windows-titlebar  # 单独
 
 控制中心在“窗口直通：开”时会自动启动/复用 `winferry-client`；同一时刻只应运行一个转发客户端实例。
 
+English README: [../README.en.md](../README.en.md) · English manual: [../docs/MANUAL.en.md](../docs/MANUAL.en.md)
+
 更详细的架构、协议、代码阅读和开发说明见 `docs/`：
 
 - `docs/ARCHITECTURE.md`

@@ -1,3 +1,10 @@
+/*
+ * WinFerry configuration and XDG path helpers.
+ *
+ * Settings live in ~/.config/WinFerry/winferry.conf (GKeyFile). The legacy Qt tools stored
+ * some values in other formats/locations; wf_settings_load() migrates those best-effort so
+ * upgrading does not reset the user's VM name, launch mode, or USB auto-forward rules.
+ */
 #include "wf_config.h"
 #include "wf_util.h"
 
@@ -44,6 +51,7 @@ void wf_settings_defaults(WfSettings *s) {
     s->repo_dir = g_strdup("/home/gzx/Project/winferry");
     s->use_winferry = TRUE;
     s->windows_titlebar = FALSE;
+    s->forward_all_windows = FALSE;
     s->minimize_on_launch = FALSE;
 }
 
@@ -116,6 +124,8 @@ static gboolean parse_bool_str(const char *v, gboolean fallback) {
     return fallback;
 }
 
+/* Load WinFerry settings, falling back to legacy locations/keys when the new GKeyFile does not
+ * yet exist or lacks fields. Unknown/boolean values are parsed defensively. */
 void wf_settings_load(WfSettings *s) {
     wf_settings_defaults(s);
     char *path = wf_settings_path();
@@ -129,6 +139,8 @@ void wf_settings_load(WfSettings *s) {
             s->use_winferry = g_key_file_get_boolean(kf, "launch", "useWinferry", NULL);
         if (g_key_file_has_key(kf, "launch", "windowsTitlebar", NULL))
             s->windows_titlebar = g_key_file_get_boolean(kf, "launch", "windowsTitlebar", NULL);
+        if (g_key_file_has_key(kf, "launch", "forwardAllWindows", NULL))
+            s->forward_all_windows = g_key_file_get_boolean(kf, "launch", "forwardAllWindows", NULL);
         if (g_key_file_has_key(kf, "launch", "minimizeOnLaunch", NULL))
             s->minimize_on_launch = g_key_file_get_boolean(kf, "launch", "minimizeOnLaunch", NULL);
     } else {
@@ -139,6 +151,7 @@ void wf_settings_load(WfSettings *s) {
         if ((v = legacy_ini_get(old, "General", "repoDir"))) { g_free(s->repo_dir); s->repo_dir = v; }
         if ((v = legacy_ini_get(old, "launch", "useWinferry"))) { s->use_winferry = parse_bool_str(v, s->use_winferry); g_free(v); }
         if ((v = legacy_ini_get(old, "launch", "windowsTitlebar"))) { s->windows_titlebar = parse_bool_str(v, s->windows_titlebar); g_free(v); }
+        if ((v = legacy_ini_get(old, "launch", "forwardAllWindows"))) { s->forward_all_windows = parse_bool_str(v, s->forward_all_windows); g_free(v); }
         if ((v = legacy_ini_get(old, "launch", "minimizeOnLaunch"))) { s->minimize_on_launch = parse_bool_str(v, s->minimize_on_launch); g_free(v); }
         g_free(old);
     }
@@ -154,6 +167,7 @@ gboolean wf_settings_save(const WfSettings *s) {
     g_key_file_set_string(kf, "general", "repoDir", s->repo_dir ? s->repo_dir : "");
     g_key_file_set_boolean(kf, "launch", "useWinferry", s->use_winferry);
     g_key_file_set_boolean(kf, "launch", "windowsTitlebar", s->windows_titlebar);
+    g_key_file_set_boolean(kf, "launch", "forwardAllWindows", s->forward_all_windows);
     g_key_file_set_boolean(kf, "launch", "minimizeOnLaunch", s->minimize_on_launch);
     gsize len = 0;
     char *data = g_key_file_to_data(kf, &len, NULL);

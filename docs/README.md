@@ -8,6 +8,8 @@ WinFerry（窗渡）把 Windows 10 KVM/QEMU 虚拟机里的应用窗口作为独
 | 文档 | 内容 |
 | --- | --- |
 | [../README.md](../README.md) | 项目总览、核心特性、目录结构、最短构建与运行步骤 |
+| [../README.en.md](../README.en.md) | English project overview, architecture summary, quick start and documentation index |
+| [MANUAL.en.md](MANUAL.en.md) | English user manual: control center, forwarding client, app list, USB passthrough, configuration and troubleshooting |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | 当前完整架构：Linux 控制中心、转发客户端、Windows 代理、共享内存、QGA、USB、剪贴板、弹出菜单、输入法 |
 | [DEVELOPMENT.md](DEVELOPMENT.md) | 开发环境、依赖安装（含无 root 的本地 GTK4 dev sysroot）、构建、安装、运行、调试、编码规范与扩展指南 |
 
@@ -29,20 +31,11 @@ WinFerry（窗渡）把 Windows 10 KVM/QEMU 虚拟机里的应用窗口作为独
 - `helper/winferry-shm-helper.c`：root 系统服务，向客户端转交 QEMU guest RAM memfd。
 - `scripts/`：Linux 构建、安装、本地开发依赖脚本，以及 guest 代理重启脚本。
 
-## 4. 历史阶段记录（保留作参考）
-
-这些文档记录了项目从 spike 到原型阶段的过程，部分命令和目录（如旧 Qt 工具、Python `phase1_demo.py`）已经过时，仅供了解背景：
-
-- [PLAN.md](PLAN.md)：早期总体计划。
-- [PLAN-v0.3-all-in-one.md](PLAN-v0.3-all-in-one.md)：早期一体化方案规划。
-- [PHASE0-STATUS.md](PHASE0-STATUS.md)：Phase 0 技术验证（WGC、AWE、输入等）。
-- [PHASE1-STATUS.md](PHASE1-STATUS.md)：Phase 1 垂直切片和交互细节迭代记录（缩放、弹出菜单、剪贴板、标题栏等）。
-
-## 5. 当前主线状态
+## 4. 当前主线状态
 
 Linux 侧已经切换为 **纯 C17 + GTK4/GLib/GIO**：
 
 - `winferry-control`：一个统一 UI 程序，包含“应用 / USB 直通 / 设置”三个页面。
 - `winferry-client`：独立的窗口转发程序，负责显示 Windows 窗口、输入/输入法、弹出菜单、剪贴板与实时缩放。
 - Windows 端代理 `winferry-agent` 保留 **C++20**，是项目中唯一的 C++ 模块。
-- 旧 Qt 工具已移除；旧 Python 原型（`host/`、`run_demo.sh`）仅作为历史行为参考保留，不再是主线入口。
+- 旧 Qt 工具、旧 Python 原型与阶段性历史文档已移除；当前实现与文档保持一致。

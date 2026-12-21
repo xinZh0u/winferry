@@ -1,3 +1,18 @@
+/*
+ * Forwarding client internal state and API.
+ *
+ * Threading: all GTK/UI objects and shared-memory ring consumption run on the GTK main thread.
+ * The agent is a separate Windows process; communication is lock-free SPSC rings in guest RAM.
+ *
+ * Data flow:
+ *   agent -> WfControl event ring -> handle_event() -> GTK toplevels / popups
+ *   agent -> frame descriptor + data rings -> wf_poll_tick() -> wf_on_frame() -> WfView
+ *   UI -> input/command rings -> agent -> SendInput / ShowWindow / SetWindowPos
+ *
+ * Pixel frames are tightly cropped by the agent; WfView draws them 1:1 when the host allocation
+ * matches the guest content and leaves unfilled areas blank during live resize rather than
+ * stretching stale pixels.
+ */
 #ifndef WF_CLIENT_H
 #define WF_CLIENT_H
 
@@ -84,6 +99,10 @@ struct WinState {
     gboolean host_dragging;
     const char *cursor_name; /* static string or NULL */
 
+    gboolean resizable;
+    gboolean constraints_applied;
+    int min_w, min_h;   /* guest-side minimum display size derived from WM_GETMINMAXINFO */
+    int max_w, max_h;   /* guest-side maximum display size (0 = unlimited) */
     gboolean guest_minimized;
     gboolean guest_maximized;
     gboolean guest_maximize_pending;
@@ -119,6 +138,7 @@ struct App {
     guint64 active_wid;
     gboolean activated;
     gboolean windows_titlebar;
+    gboolean forward_all; /* --forward-all: ignore match filters and forward every window */
 
     gint64 last_stats_us;
     guint64 total_frames;
@@ -161,7 +181,7 @@ gboolean wf_is_popup_event(const WfEvent *ev);
 
 /* ---- poll.c ---- */
 void wf_poll_tick(App *app);
-void wf_on_frame(App *app, const WfFrameDesc *d, guint8 *payload);
+gboolean wf_on_frame(App *app, const WfFrameDesc *d, guint8 *payload);
 void wf_reload_match_terms(App *app, gboolean force);
 void wf_poll_clipboard(App *app);
 void wf_publish_host_clipboard(App *app, const char *text);

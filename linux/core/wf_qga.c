@@ -1,3 +1,11 @@
+/*
+ * QEMU Guest Agent transport helpers.
+ *
+ * QGA is reached through the local libvirt virsh client. This file owns the request/reply
+ * JSON framing, UTF-16LE base64 encoding for PowerShell -EncodedCommand, PowerShell output
+ * cleanup (CLIXML stderr extraction / GB18030 fallback), and guest-file streaming used for
+ * PFN tables and per-application icons.
+ */
 #include "wf_qga.h"
 #include "wf_util.h"
 

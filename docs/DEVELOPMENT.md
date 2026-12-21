@@ -12,8 +12,6 @@
 | `winferry-agent` | C++20 + Win32/WGC/WinRT/D3D11 | 当前主线，唯一的 C++ 模块 |
 | `helper/winferry-shm-helper` | C | root 系统服务，转发 guest RAM memfd |
 | 旧 `tools/*-gui`（Qt6） | C++/Qt6 | 已删除，由 `winferry-control` 替换 |
-| 旧 `host/` Python 原型 | Python + PyGObject | 保留作历史行为参考，不再是主线入口 |
-| `run_demo.sh` | Python 原型启动脚本 | 同上，仅历史参考 |
 
 ## 2. Linux 开发环境依赖
 
@@ -309,7 +307,6 @@ virsh qemu-agent-command win10-phys '{"execute":"guest-exec-status","arguments":
 
 ```bash
 scripts/build-linux.sh
-python3 -m py_compile host/winferry/phase1_demo.py host/winferry/protocol.py   # 若同时改了旧 Python 参考代码
 ```
 
 并手动跑一遍：
@@ -320,4 +317,4 @@ python3 -m py_compile host/winferry/phase1_demo.py host/winferry/protocol.py   #
 4. 中英文复制粘贴双向；
 5. USB 页面刷新与规则保存/取消。
 
-不需要手工维护 `run_demo.sh` 或旧 Qt 工具；它们不再属于主线。
+旧 Python 原型和旧 Qt 工具已移除，不再属于主线。

@@ -1,4 +1,14 @@
-/* Forwarded Linux windows: GTK4 toplevel, input, IME, drag/resize grips and dialogs. */
+/* Forwarded Linux windows: GTK4 toplevel, rendering view, input, IME, drag/resize grips,
+ * dialogs, and per-Windows-application taskbar identity.
+ *
+ * Each tracked HWND becomes an independent GtkApplicationWindow containing a WfView custom
+ * widget. WfView deliberately avoids scaling lagging frames during live resizes: steady-state
+ * frames match the allocation and draw 1:1; mismatched frames are anchored top-left at natural
+ * size with blank background. The file also maps keyboard/mouse/wheel events to Windows client
+ * coordinates, ties ibus composition to the guest caret rectangle, closes windows safely from
+ * idle callbacks, and materializes per-app .desktop/icon assets from agent metadata so Wayland
+ * taskbars show the Windows application's name and icon.
+ */
 #include "wf_client.h"
 #include "../core/wf_qga.h"
 #include <gdk/wayland/gdkwayland.h>
@@ -48,6 +58,71 @@ static void wf_view_measure(GtkWidget *widget, GtkOrientation orient, int for_si
     *natural = nat;
 }
 
+/* Apply Windows resize constraints to the Linux toplevel.
+ *
+ * Non-resizable windows (no WS_THICKFRAME, typically fixed dialogs such as Keil's target
+ * options) must not expose CSD/borderless resize grips or let the compositor resize them.
+ * Resizable windows get a minimum widget size derived from WM_GETMINMAXINFO (outer tracking
+ * size converted to the visible display dimensions for the active titlebar mode). The
+ * maximum tracking size is enforced by the agent when applying SetWindowPos; GTK4/Wayland
+ * has no API to publish a hard maximum size on a toplevel. */
+static void apply_window_constraints(WinState *st) {
+    if (!st || !st->window || !st->picture) return;
+    gboolean resizable = (st->ev.flags & WF_EVTF_RESIZABLE) != 0;
+    int non_w = MAX(0, st->ev.ww - st->ev.cw);
+    int non_h = MAX(0, st->ev.wh - st->ev.ch);
+    int min_cw = (st->ev.min_w > non_w) ? st->ev.min_w - non_w : 0;
+    int min_ch = (st->ev.min_h > non_h) ? st->ev.min_h - non_h : 0;
+    int max_cw = (st->ev.max_w > non_w) ? st->ev.max_w - non_w : 0;
+    int max_ch = (st->ev.max_h > non_h) ? st->ev.max_h - non_h : 0;
+    int min_dw = 0, min_dh = 0, max_dw = 0, max_dh = 0;
+    if (st->app->windows_titlebar) {
+        int extra_w = MAX(0, st->ev.cx) + 1;
+        int extra_h = MAX(0, st->ev.cy) + 1;
+        if (min_cw > 0) min_dw = min_cw + extra_w;
+        if (min_ch > 0) min_dh = min_ch + extra_h;
+        if (max_cw > 0) max_dw = max_cw + extra_w;
+        if (max_ch > 0) max_dh = max_ch + extra_h;
+    } else {
+        min_dw = min_cw;
+        min_dh = min_ch > 0 ? min_ch + MAX(0, st->ev.menu_h) : 0;
+        max_dw = max_cw;
+        max_dh = max_ch > 0 ? max_ch + MAX(0, st->ev.menu_h) : 0;
+    }
+    gboolean newly_fixed = st->resizable && !resizable;
+    gboolean changed = !st->constraints_applied || st->resizable != resizable ||
+                       st->min_w != min_dw || st->min_h != min_dh ||
+                       st->max_w != max_dw || st->max_h != max_dh;
+    st->resizable = resizable;
+    st->min_w = min_dw;
+    st->min_h = min_dh;
+    st->max_w = max_dw;
+    st->max_h = max_dh;
+    gtk_window_set_resizable(GTK_WINDOW(st->window), resizable);
+    if (newly_fixed) wf_resize_cancel_timers(st);
+    gtk_widget_set_size_request(st->picture,
+                                resizable && min_dw > 0 ? min_dw : -1,
+                                resizable && min_dh > 0 ? min_dh : -1);
+    if (changed) {
+        st->constraints_applied = TRUE;
+        wf_client_log("window constraints %#llx resizable=%d min=%dx%d max=%dx%d",
+                      (unsigned long long)st->wid, resizable ? 1 : 0,
+                      min_dw, min_dh, max_dw, max_dh);
+    }
+}
+
+/* Draw the latest texture into the current allocation.
+ *
+ * Three cases:
+ *   1. Maximized/fullscreen windows may use FILL or CONTAIN, but only once the texture size
+ *      matches the current guest display dimensions (avoids stretching the previous frame
+ *      during a maximize transition).
+ *   2. Normal windows stretch to fill only when texture pixels already match the widget
+ *      allocation (1:1 steady state / pixel alignment).
+ *   3. Otherwise (mid-resize, guest frame lagging behind host allocation) draw the old texture
+ *      at its natural size anchored top-left and leave the remaining area transparent/blank.
+ *      This guarantees text and UI are never deformed while Windows is still repainting.
+ */
 static void wf_view_snapshot(GtkWidget *widget, GtkSnapshot *snapshot) {
     WfView *v = (WfView *)widget;
     if (!v->texture) return;
@@ -127,6 +202,7 @@ WinState *wf_window_find(App *app, guint64 wid) {
 }
 
 static gboolean window_matches_ev(App *app, const WfEvent *ev) {
+    if (app->forward_all) return TRUE;
     char *title = wf_safe_str(ev->title, sizeof(ev->title));
     char *cls = wf_safe_str(ev->cls, sizeof(ev->cls));
     gboolean match = TRUE;
@@ -152,6 +228,7 @@ static gboolean window_matches_ev(App *app, const WfEvent *ev) {
 }
 
 static gboolean has_filter(const App *app) {
+    if (app->forward_all) return FALSE;
     return (app->match && *app->match) || (app->match_file && *app->match_file);
 }
 
@@ -540,6 +617,13 @@ static void on_click(GtkGestureClick *gesture, int n_press, double x, double y, 
 static void on_click_released(GtkGestureClick *gesture, int n_press, double x, double y, gpointer data);
 static gboolean on_scroll(GtkEventControllerScroll *c, double dx, double dy, gpointer data);
 
+/* Create (or retry creating) the host GTK window for a Windows HWND.
+ *
+ * Dialogs (#32770) may wait in pending_dialogs until an owner window with the same PID exists;
+ * filtered non-dialog windows must match the configured title/class terms. Once created, the
+ * window wires GTK controllers/signals, loads per-process taskbar identity and Wayland app_id,
+ * presents itself, and requests capture from the agent. All widget lifetime rules are documented
+ * at the callbacks below (notably deferred destruction to keep focus-out callbacks safe). */
 void wf_ensure_window(App *app, const WfEvent *ev, gboolean retry) {
     guint64 wid = ev->window_id;
     if (wf_map_get_u64(app->windows, wid) || wf_map_get_u64(app->failed, wid)) return;
@@ -589,6 +673,7 @@ void wf_ensure_window(App *app, const WfEvent *ev, gboolean retry) {
     st->content_w = ev->cw + MAX(0, ev->cx) + 1;
     st->content_h = ev->ch + MAX(0, ev->cy) + 1;
     st->menu_h = MAX(0, ev->menu_h);
+    st->resizable = (ev->flags & WF_EVTF_RESIZABLE) != 0;
     st->guest_maximized = (ev->flags & WF_EVTF_MAXIMIZED) != 0;
     st->im_anchor_set = TRUE;
     st->im_ax = 24; st->im_ay = 64; st->im_ah = 20;
@@ -623,6 +708,7 @@ void wf_ensure_window(App *app, const WfEvent *ev, gboolean retry) {
     gtk_overlay_set_child(GTK_OVERLAY(overlay), pic);
     gtk_window_set_child(GTK_WINDOW(w), overlay);
     gtk_window_set_focus(GTK_WINDOW(w), pic);
+    apply_window_constraints(st);
     wf_map_put_u64(app->windows, wid, st);
 
     g_signal_connect(w, "notify::default-width", G_CALLBACK(on_default_size_notify), st);
@@ -743,6 +829,7 @@ void wf_handle_window_update(App *app, const WfEvent *ev) {
         st->content_w = st->cw + MAX(0, ev->cx) + 1;
         st->content_h = st->ch + MAX(0, ev->cy) + 1;
     }
+    apply_window_constraints(st);
     char *title = wf_safe_str(ev->title, sizeof(ev->title));
     const char *cur = gtk_window_get_title(GTK_WINDOW(st->window));
     if (g_strcmp0(title, cur) != 0) gtk_window_set_title(GTK_WINDOW(st->window), *title ? title : "WinFerry");
@@ -814,6 +901,7 @@ static void set_picture_cursor(WinState *st, const char *name) {
 }
 
 static gboolean edge_at(WinState *st, double x, double y, GdkSurfaceEdge *out) {
+    if (!st->resizable) return FALSE;
     int pw = gtk_widget_get_width(st->picture), ph = gtk_widget_get_height(st->picture);
     if (pw <= 0 || ph <= 0) return FALSE;
     const double g = 6.0;
@@ -852,7 +940,7 @@ static void begin_host_drag(WinState *st) {
     wf_view_set_fit(st->picture, GTK_CONTENT_FIT_FILL);
     if (st->settle_timeout) { g_source_remove(st->settle_timeout); st->settle_timeout = 0; }
     if (st->drag_timeout) { g_source_remove(st->drag_timeout); st->drag_timeout = 0; }
-    st->drag_timeout = g_timeout_add(260, drag_timeout_cb, st);
+    st->drag_timeout = g_timeout_add(90, drag_timeout_cb, st);
 }
 
 static gboolean try_host_drag_or_resize(GtkGestureClick *gesture, WinState *st, double x, double y) {
@@ -962,10 +1050,22 @@ static void on_motion_leave(GtkEventControllerMotion *c, gpointer data) {
     if (st->app->windows_titlebar && !st->host_dragging) set_picture_cursor(st, NULL);
 }
 
+static uint32_t wheel_modifiers(GtkEventController *controller) {
+    GdkModifierType state = gtk_event_controller_get_current_event_state(controller);
+    uint32_t mods = 0;
+    if (state & GDK_CONTROL_MASK) mods |= WF_INPUTF_CTRL;
+    if (state & GDK_SHIFT_MASK) mods |= WF_INPUTF_SHIFT;
+    if (state & GDK_ALT_MASK) mods |= WF_INPUTF_ALT;
+    return mods;
+}
+
 static gboolean on_scroll(GtkEventControllerScroll *c, double dx, double dy, gpointer data) {
-    (void)c; (void)dx;
+    (void)dx;
     WinState *st = data;
-    wf_push_input_mouse_wheel(&st->app->gm, st->wid, (int)(-dy * 120.0));
+    /* Preserve Ctrl/Shift/Alt so Windows text editors receive Ctrl+wheel zoom just like
+     * native input; the agent brackets the wheel with modifier key events. */
+    wf_push_input_mouse_wheel(&st->app->gm, st->wid, (int)(-dy * 120.0),
+                              wheel_modifiers(GTK_EVENT_CONTROLLER(c)));
     return TRUE;
 }
 
@@ -1013,27 +1113,20 @@ static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval, 
     gboolean is_special = key_special(keyval, &sk_vk, &sk_ext);
     gboolean is_func = keyval >= GDK_KEY_F1 && keyval <= GDK_KEY_F12;
 
-    /* Let the host IME handle composition/shortcuts unless a real modifier shortcut or
-     * Shift+navigation combination belongs to the focused Windows control. */
-    char *preedit = NULL;
-    PangoAttrList *attrs = NULL;
-    int cursor = 0;
-    gtk_im_context_get_preedit_string(st->im, &preedit, &attrs, &cursor);
-    gboolean have_preedit = preedit && *preedit;
-    g_free(preedit);
-    if (attrs) pango_attr_list_unref(attrs);
-    gboolean bypass_im = !have_preedit && (ctrl || alt || (shift && (is_special || is_func)));
-    if (!bypass_im) {
-        GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(st->window));
-        GdkDevice *dev = gtk_event_controller_get_current_event_device(GTK_EVENT_CONTROLLER(controller));
-        if (!dev) {
-            GdkSeat *seat = gdk_display_get_default_seat(gtk_widget_get_display(st->window));
-            if (seat) dev = gdk_seat_get_keyboard(seat);
-        }
-        guint32 tm = gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(controller));
-        if (gtk_im_context_filter_key(st->im, TRUE, surface, dev, tm, keycode, state, 0))
-            return TRUE;
+    /* Give the host IME the first chance to consume every key event, including Ctrl/Alt
+     * combinations. IBus engine-switch hotkeys (Ctrl+Space, Alt+Shift, Alt+grave, ...) must
+     * reach the input method context; consuming them here would make input-method switching
+     * impossible in forwarded windows. If the IME does not consume the key, normal Windows
+     * shortcuts and text input are handled below. */
+    GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(st->window));
+    GdkDevice *dev = gtk_event_controller_get_current_event_device(GTK_EVENT_CONTROLLER(controller));
+    if (!dev) {
+        GdkSeat *seat = gdk_display_get_default_seat(gtk_widget_get_display(st->window));
+        if (seat) dev = gdk_seat_get_keyboard(seat);
     }
+    guint32 tm = gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(controller));
+    if (gtk_im_context_filter_key(st->im, TRUE, surface, dev, tm, keycode, state, 0))
+        return TRUE;
 
     uint32_t mods[3];
     guint nmods = 0;
@@ -1092,6 +1185,5 @@ static gboolean on_key_released(GtkEventControllerKey *controller, guint keyval,
         if (seat) dev = gdk_seat_get_keyboard(seat);
     }
     guint32 tm = gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(controller));
-    gtk_im_context_filter_key(st->im, FALSE, surface, dev, tm, keycode, state, 0);
-    return FALSE;
+    return gtk_im_context_filter_key(st->im, FALSE, surface, dev, tm, keycode, state, 0);
 }

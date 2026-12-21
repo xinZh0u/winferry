@@ -1,3 +1,10 @@
+/*
+ * QEMU Guest Agent (QGA) client helpers.
+ *
+ * Every call shells out to `virsh qemu-agent-command` and parses the JSON reply. These calls
+ * are synchronous and may block for the virsh timeout; callers on the GTK main thread should
+ * only use them for short metadata reads and move long guest operations to a worker thread.
+ */
 #ifndef WF_QGA_H
 #define WF_QGA_H
 

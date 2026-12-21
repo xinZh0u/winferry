@@ -1,5 +1,11 @@
-/* Minimal JSON DOM parser/writer helpers for QGA and app-list traffic.
- * Kept small on purpose: the Linux UI only needs objects/arrays/strings/numbers/bools. */
+/*
+ * Minimal JSON DOM parser/writer helpers for QGA and app-list traffic.
+ *
+ * Kept small on purpose: the Linux UI only needs objects/arrays/strings/numbers/bools.
+ * The parser is strict enough for diagnostic errors (offset in GError) but deliberately
+ * does not implement JSON Pointer or schema validation. Nodes own their children/strings;
+ * free the root with wf_json_free() and never keep pointers into a freed tree.
+ */
 #ifndef WF_JSON_H
 #define WF_JSON_H
 

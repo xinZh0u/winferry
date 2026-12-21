@@ -1,9 +1,19 @@
 /* WinFerry shared-memory protocol (Phase 1, version 1)
  *
- * The Windows agent allocates a 64 MiB AWE buffer (locked physical pages), stamps page headers
- * (WFBUF001) and publishes the PFN list to D:\winferry\run\shm.txt.  The Linux daemon maps the
- * QEMU guest RAM memfd and translates each 4 KiB buffer page via its PFN; all rings live in the
- * AWE buffer and are addressed by byte offset from the start of that buffer.
+ * The Windows agent allocates a 64 MiB AWE buffer backed by locked physical pages and publishes
+ * its PFN list (D:\winferry\run\shm.txt). The Linux side maps the QEMU guest RAM memfd and
+ * translates each 4 KiB AWE page via its PFN, so both processes address the same control block,
+ * event/command/input rings, frame-descriptor ring, pixel data ring, and clipboard slot.
+ *
+ * Concurrency and memory ordering:
+ *   - Control head/tail fields are 64-bit and accessed with single-producer/single-consumer
+ *     release/acquire semantics. A slot is written before its producer tail advances.
+ *   - Events/commands/input/frame descriptors are fixed-size records in their own ring. Pixel
+ *     payloads live in the separate data ring and are referenced by data_off/data_len.
+ *   - All structs are packed deterministically because the C and C++ sides compile with
+ *     different ABIs/toolchains; WfControl/WfEvent/etc. sizes are statically asserted.
+ *
+ * Keep this header and the guest-side copy under the Windows share root synchronized.
  */
 #ifndef WINFERRY_PROTOCOL_H
 #define WINFERRY_PROTOCOL_H
@@ -72,6 +82,7 @@ extern "C" {
 #define WF_EVTF_MAXIMIZED     0x4u
 #define WF_EVTF_TOOLWINDOW    0x8u
 #define WF_EVTF_POPUP         0x10u
+#define WF_EVTF_RESIZABLE     0x20u /* WS_THICKFRAME: user-resizable window */
 #define WF_EVTF_CAPTURE_FAIL  0x80000000u
 
 /* Command types (host -> agent) */
@@ -96,6 +107,9 @@ extern "C" {
 #define WF_INPUTF_KEYUP       0x1u
 #define WF_INPUTF_EXTENDED    0x2u
 #define WF_INPUTF_BUTTON_DOWN 0x4u
+#define WF_INPUTF_CTRL        0x8u  /* wheel modifier: Ctrl held (e.g. Ctrl+wheel zoom) */
+#define WF_INPUTF_SHIFT       0x10u /* wheel modifier: Shift held */
+#define WF_INPUTF_ALT         0x20u /* wheel modifier: Alt held */
 
 /* Frame descriptor types / formats */
 #define WF_FRAME_FULL         1u
@@ -148,7 +162,10 @@ typedef struct WfEvent {
     int32_t  caret_x, caret_y, caret_w, caret_h; /* text caret rect in client coords; w/h <= 0 = unavailable */
     char     title[184];       /* UTF-8, NUL padded */
     char     cls[52];          /* window class name UTF-8 */
-    uint8_t  pad[8];
+    /* WM_GETMINMAXINFO outer-window tracking limits in guest pixels; 0 = unspecified.
+     * Valid for resizable windows; fixed windows have WF_EVTF_RESIZABLE cleared. */
+    uint16_t min_w, min_h;
+    uint16_t max_w, max_h;
 } WfEvent;
 
 typedef struct WfCommand {

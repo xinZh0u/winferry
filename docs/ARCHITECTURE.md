@@ -97,7 +97,6 @@ winferry/
 ├── helper/winferry-shm-helper.c      # root memfd helper
 ├── scripts/                  # 构建、安装、本地 GTK dev 环境、重启代理
 ├── docs/                     # 项目文档（本目录）
-└── host/                     # 旧 Python 原型（历史参考，不再是主线）
 ```
 
 ## 5. 启动与数据流
@@ -209,4 +208,4 @@ USB 页面完全用纯 C 实现旧 Qt 工具的功能：
 
 - `winferry-control` 和 `winferry-client` 是当前唯一的 Linux 主线实现。
 - 旧 Qt 工具源码已删除。
-- `host/winferry/*.py`、`run_demo.sh` 等 Python 垂直切片作为历史参考保留，协议与交互行为以当前 C 实现和本文档为准。
+- 旧 Python 原型已移除；协议与交互行为以当前 C/C++ 实现和本文档为准。

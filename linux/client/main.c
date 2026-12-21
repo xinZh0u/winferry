@@ -1,8 +1,11 @@
 /* winferry-client: native GTK4/C forwarding client.
  *
- * Separate from the unified WinFerry control center. Reads frames/events from the agent's
- * shared AWE rings, renders each Windows window as an independent GTK4 toplevel and forwards
- * input, IME composition, popup menus and clipboard text. */
+ * Separate from the unified WinFerry control center. This module bootstraps the connection to
+ * the guest agent (QEMU memfd + PFN table via QGA, with optional stale-agent restart), registers
+ * the GTK application and CSS provider, owns the map/logging/time helpers, and schedules the
+ * main polling tick that drives events, frames, clipboard sync, and match-term hot reload.
+ * Window/popup/input behavior lives in window.c, popup.c, resize.c, and poll.c.
+ */
 #define _GNU_SOURCE
 #include "wf_client.h"
 #include "wf_util.h"
@@ -170,6 +173,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
     wf_client_log("winferry-client ready (GTK backend=%s display=%s)",
                   backend ? backend : "default", display ? gdk_display_get_name(display) : "none");
     wf_clipboard_init(app);
+    if (app->forward_all) wf_client_log("forward-all enabled: ignoring title/class match filters");
     if (app->match_file && *app->match_file) wf_reload_match_terms(app, TRUE);
     g_timeout_add(4, poll_tick_cb, app);
 }
@@ -179,6 +183,7 @@ static void print_usage(const char *argv0) {
         "Usage: %s [options]\n"
         "  --match SUBSTR            forward windows whose title/class contains SUBSTR\n"
         "  --match-file PATH         file with one title/class substring per line (live reload)\n"
+        "  --forward-all             ignore match filters and forward all eligible Windows windows\n"
         "  --windows-titlebar        borderless Linux window showing Windows titlebar\n"
         "  --domain NAME             libvirt domain / QEMU guest tag (default win10-phys)\n"
         "  --pfn PATH                PFN table file (default: QGA guest file, then local file)\n"
@@ -197,6 +202,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { print_usage(argv[0]); return 0; }
         else if (!strcmp(argv[i], "--windows-titlebar")) app->windows_titlebar = TRUE;
+        else if (!strcmp(argv[i], "--forward-all")) app->forward_all = TRUE;
         else if (!strcmp(argv[i], "--no-auto-restart")) app->no_auto_restart = TRUE;
         else if (!strcmp(argv[i], "--match") && i + 1 < argc) app->match = g_strdup(argv[++i]);
         else if (!strcmp(argv[i], "--match-file") && i + 1 < argc) app->match_file = g_strdup(argv[++i]);

@@ -1,5 +1,11 @@
 /* winferry-control: unified GTK4/C control center (Apps + USB passthrough + Settings).
- * The forwarding client is a separate executable, winferry-client. */
+ *
+ * The forwarding client is a separate executable, winferry-client. This binary manages its
+ * lifecycle (find the installed binary, reuse an existing correct instance, restart on settings
+ * changes, stop on exit), renders the three notebook pages, and persists preferences through
+ * wf_config. All widget updates happen on the GTK main thread; long guest/QGA/virsh work runs
+ * in worker threads or child processes and reports back through idle callbacks.
+ */
 #define _GNU_SOURCE
 #include "control.h"
 
@@ -116,9 +122,11 @@ static char *find_client_binary(Control *c) {
 
 void control_update_hints(Control *c) {
     if (c->app_hint_label) {
-        char *hint = g_strdup_printf("VM: %s · %s", c->settings.domain ? c->settings.domain : "?",
-            c->settings.use_winferry ? (c->settings.windows_titlebar ? "原生 Windows 标题栏" : "Linux 原生标题栏")
-                                     : "窗口直通已关闭");
+        const char *titlebar = c->settings.windows_titlebar ? "原生 Windows 标题栏" : "Linux 原生标题栏";
+        char *hint = c->settings.use_winferry
+            ? g_strdup_printf("VM: %s · %s%s", c->settings.domain ? c->settings.domain : "?",
+                              titlebar, c->settings.forward_all_windows ? " · 转发所有窗口" : "")
+            : g_strdup_printf("VM: %s · 窗口直通已关闭", c->settings.domain ? c->settings.domain : "?");
         gtk_label_set_text(GTK_LABEL(c->app_hint_label), hint);
         g_free(hint);
     }
@@ -136,7 +144,9 @@ gboolean control_ensure_client_running(Control *c) {
     char *cmdline = NULL;
     gboolean running = control_is_managed_client_running(c, &cmdline);
     gboolean has_titlebar = cmdline && strstr(cmdline, "--windows-titlebar") != NULL;
-    if (running && has_titlebar == c->settings.windows_titlebar) {
+    gboolean has_forward_all = cmdline && strstr(cmdline, "--forward-all") != NULL;
+    if (running && has_titlebar == c->settings.windows_titlebar &&
+        has_forward_all == c->settings.forward_all_windows) {
         g_free(cmdline);
         return TRUE;
     }
@@ -160,9 +170,10 @@ gboolean control_ensure_client_running(Control *c) {
         "export XDG_RUNTIME_DIR=\"${XDG_RUNTIME_DIR:-/run/user/1000}\"; unset DISPLAY; fi; "
         "export GTK_IM_MODULE=\"${GTK_IM_MODULE:-ibus}\"; "
         "export IBUS_ADDRESS=\"${IBUS_ADDRESS:-$(ibus address 2>/dev/null)}\"; "
-        "exec %s --match-file %s --domain %s%s >> %s 2>&1",
+        "exec %s --match-file %s --domain %s%s%s >> %s 2>&1",
         qclient, qmatch, qdomain,
-        c->settings.windows_titlebar ? " --windows-titlebar" : "", qlog);
+        c->settings.windows_titlebar ? " --windows-titlebar" : "",
+        c->settings.forward_all_windows ? " --forward-all" : "", qlog);
     const char *cwd = c->settings.repo_dir && g_file_test(c->settings.repo_dir, G_FILE_TEST_IS_DIR)
                           ? c->settings.repo_dir : g_get_home_dir();
     pid_t pid = 0;
@@ -171,8 +182,9 @@ gboolean control_ensure_client_running(Control *c) {
         char *pid_path = wf_client_pid_path();
         wf_write_pid_file(pid_path, pid);
         g_free(pid_path);
-        control_append_log(c, "已启动 WinFerry 转发客户端 (pid %d, %s)", (int)pid,
-                           c->settings.windows_titlebar ? "原生 Windows 标题栏" : "Linux 原生标题栏");
+        control_append_log(c, "已启动 WinFerry 转发客户端 (pid %d, %s%s)", (int)pid,
+                           c->settings.windows_titlebar ? "原生 Windows 标题栏" : "Linux 原生标题栏",
+                           c->settings.forward_all_windows ? ", 转发所有窗口" : "");
     } else {
         control_append_log(c, "启动 WinFerry 转发客户端失败");
     }
@@ -218,6 +230,7 @@ static void on_settings_save(GtkButton *btn, gpointer data) {
     old.repo_dir = g_strdup(c->settings.repo_dir);
     old.use_winferry = c->settings.use_winferry;
     old.windows_titlebar = c->settings.windows_titlebar;
+    old.forward_all_windows = c->settings.forward_all_windows;
     old.minimize_on_launch = c->settings.minimize_on_launch;
 
     const char *domain = gtk_editable_get_text(GTK_EDITABLE(c->set_domain));
@@ -227,6 +240,7 @@ static void on_settings_save(GtkButton *btn, gpointer data) {
     g_free(c->settings.repo_dir); c->settings.repo_dir = g_strdup(repo);
     c->settings.use_winferry = gtk_check_button_get_active(GTK_CHECK_BUTTON(c->set_use_winferry));
     c->settings.windows_titlebar = gtk_check_button_get_active(GTK_CHECK_BUTTON(c->set_titlebar));
+    c->settings.forward_all_windows = gtk_check_button_get_active(GTK_CHECK_BUTTON(c->set_forward_all));
     c->settings.minimize_on_launch = gtk_check_button_get_active(GTK_CHECK_BUTTON(c->set_minimize));
     wf_settings_save(&c->settings);
     control_update_hints(c);
@@ -236,6 +250,7 @@ static void on_settings_save(GtkButton *btn, gpointer data) {
     gboolean turned_on = !old.use_winferry && c->settings.use_winferry;
     gboolean turned_off = old.use_winferry && !c->settings.use_winferry;
     gboolean opts_changed = old.windows_titlebar != c->settings.windows_titlebar ||
+                            old.forward_all_windows != c->settings.forward_all_windows ||
                             g_strcmp0(old.repo_dir, c->settings.repo_dir) != 0 ||
                             g_strcmp0(old.domain, c->settings.domain) != 0;
     if (turned_off) {
@@ -296,11 +311,16 @@ static GtkWidget *settings_page_new(Control *c) {
     c->set_titlebar = gtk_check_button_new_with_label("启用原生 Windows 标题栏（无边框，直接显示 Windows 标题栏）");
     gtk_check_button_set_active(GTK_CHECK_BUTTON(c->set_titlebar), c->settings.windows_titlebar);
     gtk_box_append(GTK_BOX(page), c->set_titlebar);
+    c->set_forward_all = gtk_check_button_new_with_label("直接转发所有 Windows 窗口（忽略应用匹配关键字）");
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(c->set_forward_all), c->settings.forward_all_windows);
+    gtk_widget_set_tooltip_text(c->set_forward_all,
+        "开启后，Windows 中所有普通顶层窗口都会直接显示为独立的 WinFerry Linux 窗口，无需匹配应用列表关键字。");
+    gtk_box_append(GTK_BOX(page), c->set_forward_all);
     c->set_minimize = gtk_check_button_new_with_label("启动软件后最小化控制中心");
     gtk_check_button_set_active(GTK_CHECK_BUTTON(c->set_minimize), c->settings.minimize_on_launch);
     gtk_box_append(GTK_BOX(page), c->set_minimize);
 
-    GtkWidget *note = gtk_label_new("修改标题栏模式或虚拟机名后，已运行的 WinFerry 转发客户端会自动重启以应用新设置。");
+    GtkWidget *note = gtk_label_new("修改标题栏模式、全部窗口转发开关或虚拟机名后，已运行的 WinFerry 转发客户端会自动重启以应用新设置。");
     gtk_widget_set_halign(note, GTK_ALIGN_START);
     gtk_label_set_wrap(GTK_LABEL(note), TRUE);
     gtk_widget_add_css_class(note, "dim-label");

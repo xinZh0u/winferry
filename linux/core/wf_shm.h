@@ -1,3 +1,12 @@
+/*
+ * Guest shared-memory transport.
+ *
+ * The Windows agent exposes a 64 MiB AWE buffer whose 4 KiB pages are locked physical pages.
+ * The root helper passes the QEMU guest-RAM memfd to the client; wf_guest_mem_open() builds a
+ * page lookup table and maps the memfd read/write. All rings are byte-offset based inside the
+ * AWE buffer (see protocol/winferry_protocol.h). WfGuestMem is not thread-safe; serialize ring
+ * consumers/producers (the client is single-threaded on its polling loop).
+ */
 #ifndef WF_SHM_H
 #define WF_SHM_H
 
@@ -50,7 +59,7 @@ WfInputEvent wf_input_make(uint32_t type, uint32_t flags, uint64_t window_id,
 void wf_push_input_key(WfGuestMem *gm, uint64_t wid, uint32_t vk, gboolean keyup, gboolean extended);
 void wf_push_input_mouse_move(WfGuestMem *gm, uint64_t wid, int x, int y);
 void wf_push_input_mouse_button(WfGuestMem *gm, uint64_t wid, int button, gboolean down);
-void wf_push_input_mouse_wheel(WfGuestMem *gm, uint64_t wid, int delta);
+void wf_push_input_mouse_wheel(WfGuestMem *gm, uint64_t wid, int delta, uint32_t mods);
 void wf_push_input_text(WfGuestMem *gm, uint64_t wid, const char *utf8);
 void wf_push_input_focus(WfGuestMem *gm, uint64_t wid);
 

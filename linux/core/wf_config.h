@@ -1,3 +1,9 @@
+/*
+ * WinFerry configuration API.
+ *
+ * All functions returning char* transfer ownership to the caller (g_free). WfSettings owns
+ * its strings; call wf_settings_clear() when finished.
+ */
 #ifndef WF_CONFIG_H
 #define WF_CONFIG_H
 
@@ -8,6 +14,7 @@ typedef struct {
     char *repo_dir;            /* WinFerry checkout directory */
     gboolean use_winferry;     /* launch apps as forwarded windows */
     gboolean windows_titlebar; /* borderless forwarding showing Windows titlebar */
+    gboolean forward_all_windows; /* ignore title/class match terms and forward every window */
     gboolean minimize_on_launch;
 } WfSettings;
 

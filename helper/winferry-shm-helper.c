@@ -1,7 +1,13 @@
-/* WinFerry shared-memory helper (root system service, temporary for libvirt-hosted QEMU).
- * Accepts "GET <qemu_pid>\n" over a Unix socket, validates the peer uid and the QEMU
- * command line, finds the guest RAM memory-backend-memfd fd in /proc/<pid>/fd, and returns
- * it to the client via SCM_RIGHTS together with its size (uint64_t).
+/* WinFerry shared-memory helper (root system service for libvirt-hosted QEMU).
+ *
+ * Protocol: the client sends "GET <qemu_pid>\n" on the Unix socket and receives a single
+ * SCM_RIGHTS message containing the guest RAM memfd plus a little-endian uint64_t size
+ * (or an int32_t error code on failure).
+ *
+ * Security model: the helper runs as root, so it validates the peer UID (--allow-uid),
+ * confirms the target process command line matches the expected QEMU/libvirt domain and
+ * memory-backend-memfd, validates permissions on the fd, and only exports a memfd whose size
+ * falls inside [--min-size-mb, --max-size-mb]. It never opens arbitrary paths on request.
  *
  * Usage: winferry-shm-helper [--socket PATH] [--allow-uid UID] [--vm-name NAME]
  *                            [--min-size-mb N] [--max-size-mb N]
@@ -75,6 +81,9 @@ static int send_error(int sock, int32_t code) {
     return send(sock, &code, sizeof(code), MSG_NOSIGNAL) == sizeof(code) ? 0 : -1;
 }
 
+/* Locate the single memory-backend-memfd region for the validated QEMU PID by scanning its
+ * open fds and checking the backing file/memfd size. Returns 0 on success and duplicates the
+ * fd into *out_fd; validation failures fill the caller's error buffer. */
 static int find_memfd(pid_t pid, int *out_fd, uint64_t *out_size, char *err, size_t errcap) {
     char comm[64] = {0};
     char path[128], cmdline[65536];

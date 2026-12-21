@@ -1,6 +1,13 @@
 #define _GNU_SOURCE
-/* Shared-memory polling loop: Windows window events, WGC frames, clipboard bridge and live
- * match-file reload. */
+/* Shared-memory polling loop: Windows window events, WGC/PrintWindow frames, clipboard bridge
+ * and live match-file reload.
+ *
+ * Every tick drains the event ring into window/popup state, decodes only the newest frame per
+ * window (older descriptors are released without copying pixels), publishes/consumes the text
+ * clipboard slot, and periodically reloads match terms. Geometry updates are driven by WfEvent
+ * and GTK allocation signals; frame pixels never mutate logical window geometry. The polling
+ * interval is intentionally short (2 ms) so resize acknowledgements and input stay responsive.
+ */
 #include "wf_client.h"
 #include <string.h>
 #include <sys/stat.h>
@@ -202,14 +209,18 @@ static void handle_event(App *app, const WfEvent *ev) {
     }
 }
 
-void wf_on_frame(App *app, const WfFrameDesc *d, guint8 *payload) {
+/* Consume one latest frame for a window or popup. The agent already ships a tightly cropped
+ * texture, so titlebar-mode frames hand the ring payload directly to GdkMemoryTexture (zero
+ * extra copy); default-mode frames copy only the menu+client sub-rectangle. Returns TRUE when
+ * this function took ownership of payload (caller must not g_free it). */
+gboolean wf_on_frame(App *app, const WfFrameDesc *d, guint8 *payload) {
     Popup *pop = wf_popup_find(app, d->window_id);
-    if (pop) { wf_on_popup_frame(pop, d, payload); return; }
+    if (pop) { wf_on_popup_frame(pop, d, payload); return FALSE; }
     WinState *st = wf_window_find(app, d->window_id);
-    if (!st) return;
+    if (!st) return FALSE;
     uint64_t wid = st->wid;
     int w = (int)d->width, h = (int)d->height;
-    if (w <= 0 || h <= 0) return;
+    if (w <= 0 || h <= 0) return FALSE;
     /* WGC's outer-sized texture holds the visible window frame at top-left (0,0) and may pad
      * the right/bottom with black; descriptor cx/cy are client offsets inside that visible
      * frame. Titlebar mode crops (vis_x,vis_y,content_w,content_h); default mode crops
@@ -221,7 +232,7 @@ void wf_on_frame(App *app, const WfFrameDesc *d, guint8 *payload) {
         out_w = d->content_w ? (int)d->content_w : w;
         out_h = d->content_h ? (int)d->content_h : h;
         if (crop_x < 0 || crop_y < 0 || out_w <= 0 || out_h <= 0 ||
-            crop_x + out_w > w || crop_y + out_h > h) return;
+            crop_x + out_w > w || crop_y + out_h > h) return FALSE;
     } else {
         if (d->def_w > 0 && d->def_h > 0) {
             crop_x = d->def_x; crop_y = d->def_y;
@@ -231,7 +242,7 @@ void wf_on_frame(App *app, const WfFrameDesc *d, guint8 *payload) {
             out_w = d->cw; out_h = d->ch;
         }
         if (crop_x < 0 || crop_y < 0 || out_w <= 0 || out_h <= 0 ||
-            crop_x + out_w > w || crop_y + out_h > h) return;
+            crop_x + out_w > w || crop_y + out_h > h) return FALSE;
     }
     st->frame_w = w; st->frame_h = h;
     st->frame_disp_x = d->tex_x + (crop_x - d->vis_x);
@@ -244,21 +255,32 @@ void wf_on_frame(App *app, const WfFrameDesc *d, guint8 *payload) {
     size_t src_stride = (size_t)w * 4;
     size_t dst_stride = (size_t)out_w * 4;
     size_t out_size = dst_stride * (size_t)out_h;
-    guint8 *out = g_malloc(out_size);
-    for (int y = 0; y < out_h; y++) {
-        const guint8 *src = payload + (size_t)(crop_y + y) * src_stride + (size_t)crop_x * 4;
-        memcpy(out + (size_t)y * dst_stride, src, dst_stride);
+    gboolean consumed = FALSE;
+    GBytes *bytes = NULL;
+    if (crop_x == 0 && crop_y == 0 && out_w == w && out_h == h &&
+        out_size == (size_t)d->width * (size_t)d->height * 4) {
+        /* Agent already ships a tightly cropped frame: hand the payload buffer straight to
+         * GdkMemoryTexture without an extra allocation/row copy. */
+        bytes = g_bytes_new_take(payload, out_size);
+        consumed = TRUE;
+    } else {
+        guint8 *out = g_malloc(out_size);
+        for (int y = 0; y < out_h; y++) {
+            const guint8 *src = payload + (size_t)(crop_y + y) * src_stride + (size_t)crop_x * 4;
+            memcpy(out + (size_t)y * dst_stride, src, dst_stride);
+        }
+        bytes = g_bytes_new_take(out, out_size);
     }
-    GBytes *bytes = g_bytes_new_take(out, out_size);
     GdkTexture *tex = gdk_memory_texture_new(out_w, out_h, GDK_MEMORY_B8G8R8A8, bytes, (int)dst_stride);
     g_bytes_unref(bytes);
-    if (!tex) { wf_client_log("texture error %#llx out=%dx%d", (unsigned long long)wid, out_w, out_h); return; }
+    if (!tex) { wf_client_log("texture error %#llx out=%dx%d", (unsigned long long)wid, out_w, out_h); return consumed; }
     g_clear_object(&st->texture);
     st->texture = tex;
     wf_view_set_texture(st->picture, tex);
     st->frames++;
     st->bytes += d->data_len;
     wf_update_content_fit(st); /* sync expected guest size + fit for this new frame */
+    return consumed;
 }
 
 /* ---------------- main poll tick ---------------- */
@@ -324,7 +346,9 @@ void wf_poll_tick(App *app) {
         for (guint i = 0; i < nd; i++) if (is_latest[i]) latest_count++;
         app->skipped_frames += nd - latest_count;
         for (guint i = 0; i < nd; i++) {
-            if (is_latest[i] && payloads[i]) wf_on_frame(app, &descs[i], payloads[i]);
+            if (is_latest[i] && payloads[i]) {
+                if (wf_on_frame(app, &descs[i], payloads[i])) payloads[i] = NULL;
+            }
             g_free(payloads[i]);
         }
     }

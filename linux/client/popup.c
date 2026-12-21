@@ -1,5 +1,12 @@
 /* Win32 popup menus (#32768), ComboBox drop-downs (ComboLBox) and MFC owned popups are
- * rendered as GtkPopover surfaces anchored to the owner window's Picture. */
+ * rendered as GtkPopover surfaces anchored to the owner window's Picture.
+ *
+ * Popups are short-lived top-level HWNDs detached from the owner's client coordinates. The
+ * agent reports them with WF_EVTF_POPUP; the client captures their frames, positions a square
+ * GtkPopover at the owner-relative screen offset (no arrow, no autohide), forwards motion,
+ * buttons and wheel events in owner-client coordinates, and releases pressed buttons when the
+ * popup disappears. Menus are matched to the owner by process id, preferring the active window.
+ */
 #include "wf_client.h"
 #include <math.h>
 #include <string.h>
@@ -147,10 +154,16 @@ static void popup_released(GtkGestureClick *gesture, int n_press, double x, doub
 }
 
 static gboolean popup_scroll(GtkEventControllerScroll *c, double dx, double dy, gpointer data) {
-    (void)c; (void)dx;
+    (void)dx;
     Popup *pop = data;
-    if (wf_window_find(pop->app, pop->owner))
-        wf_push_input_mouse_wheel(&pop->app->gm, pop->owner, (int)(-dy * 120.0));
+    if (wf_window_find(pop->app, pop->owner)) {
+        GdkModifierType state = gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(c));
+        uint32_t mods = 0;
+        if (state & GDK_CONTROL_MASK) mods |= WF_INPUTF_CTRL;
+        if (state & GDK_SHIFT_MASK) mods |= WF_INPUTF_SHIFT;
+        if (state & GDK_ALT_MASK) mods |= WF_INPUTF_ALT;
+        wf_push_input_mouse_wheel(&pop->app->gm, pop->owner, (int)(-dy * 120.0), mods);
+    }
     return TRUE;
 }
 

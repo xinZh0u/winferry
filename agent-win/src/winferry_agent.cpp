@@ -1,7 +1,29 @@
-// WinFerry Windows agent — Phase 1 vertical slice
-// Build: x86_64-w64-mingw32-g++ -std=c++20 -O2 -DUNICODE -D_UNICODE -DINITGUID -static
-//        -I <fixinc> -I <protocol> winferry_agent.cpp -o winferry-agent.exe
-//        -ld3d11 -ldxgi -lruntimeobject -lole32 -loleaut32 -luuid -luser32 -lgdi32 -lpsapi -ldwmapi
+// WinFerry Windows agent (C++20, the only C++ module in the project).
+//
+// Build (MinGW-w64 in the Windows guest):
+//   x86_64-w64-mingw32-g++ -std=c++20 -O2 -DUNICODE -D_UNICODE -DINITGUID -static \
+//       -static-libgcc -static-libstdc++ -I <fixinc> -I <protocol> winferry_agent.cpp \
+//       -o winferry-agent.exe -ld3d11 -ldxgi -lruntimeobject -lole32 -loleaut32 -luuid \
+//       -luser32 -lgdi32 -lpsapi -ldwmapi -lshell32 -lversion
+//
+// Architecture:
+//   - Allocates the 64 MiB AWE shared buffer and publishes its PFN table; the control block and
+//     event/command/input/frame/data rings are laid out by protocol/winferry_protocol.h.
+//   - Watcher thread enumerates visible top-level windows (120 ms cadence), tracks geometry,
+//     menu-bar height, caret and minimized state, emits ADD/UPDATE/REMOVE events, and writes
+//     per-process app identity metadata/icons for the Linux taskbar.
+//   - Capture threads produce tightly cropped BGRA frames. Normal windows use Windows Graphics
+//     Capture with a fixed monitor-sized frame pool (no per-resize pool recreate); maximized
+//     windows and menu popups use single-window PrintWindow to avoid Win10 WGC bottom clipping
+//     and any screen-wide capture/duplication. Frame pixels never drive host geometry.
+//   - Input thread drains the input ring, coalesces mouse moves, and injects SendInput events.
+//   - Clipboard thread mirrors Unicode text through the shared clipboard slot.
+//   - Main thread drains the command ring in batches (coalescing stale SET_RECT targets) and
+//     performs window actions/acknowledgements without blocking on capture work.
+//
+// Locking: g_frame_cs serializes frame/data ring publication; g_wins_cs protects g_wins and
+// g_caps_cs protects capture task ownership. Only the main thread mutates window state via
+// ShowWindow/SetWindowPos; worker threads snapshot geometry via GDI/DWM/Win32 getters.
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
@@ -139,18 +161,17 @@ static bool input_pop(WfInputEvent& out) {
 }
 
 // returns seq on success, 0 on drop
+// returns seq on success, 0 on drop
 static uint32_t frame_push(uint64_t hwnd, const uint8_t* pixels, uint32_t w, uint32_t h,
                            uint32_t content_w, uint32_t content_h,
                            const RECT& wrext, const RECT& crect, uint32_t cx, uint32_t cy,
                            int32_t vis_x, int32_t vis_y, int32_t tex_x, int32_t tex_y,
                            int32_t menu_h) {
-    EnterCriticalSection(&g_frame_cs);
-    uint32_t seq = 0;
-    uint32_t len = w * h * 4;
-    // WGC renders the visible window content inset inside the outer-rect texture
-    // (transparent padding is alpha 0; the inset depends on DWM maximized/normal borders and
-    // the maximized bottom strip can be clipped). Find the full opaque alpha bounding box from
-    // the four edges (only padding-sized scans) so crops are pixel-exact in all window states.
+    (void)content_w; (void)content_h; (void)vis_x; (void)vis_y;
+    // WGC renders the visible window content inset inside the outer-rect texture (transparent
+    // padding has alpha 0). Find the full opaque alpha bounding box from the four edges so we can
+    // ship only the tight visible content through the shared ring. This also keeps the ring cost
+    // low when WGC uses a fixed oversized frame pool that never needs Recreate on resize.
     int32_t bx0 = 0, by0 = 0, bx1 = (int32_t)w, by1 = (int32_t)h;
     {
         auto row_opaque = [&](int32_t y) {
@@ -175,41 +196,51 @@ static uint32_t frame_push(uint64_t hwnd, const uint8_t* pixels, uint32_t w, uin
             if (left <= right) { bx0 = left; by0 = top; bx1 = right + 1; by1 = bot + 1; }
         }
     }
-    int32_t ox = bx0, oy = by0;
-    int32_t bbox_w = std::max<int32_t>(1, bx1 - bx0);
-    int32_t bbox_h = std::max<int32_t>(1, by1 - by0);
+    const uint32_t out_w = (uint32_t)std::max<int32_t>(1, bx1 - bx0);
+    const uint32_t out_h = (uint32_t)std::max<int32_t>(1, by1 - by0);
+    const uint32_t row_bytes = out_w * 4;
+    const uint64_t len64 = (uint64_t)row_bytes * out_h;
+    if (len64 > WF_DATA_SIZE) return 0;
+    const uint32_t len = (uint32_t)len64;
+
+    EnterCriticalSection(&g_frame_cs);
+    uint32_t seq = 0;
     uint64_t fh = g_ctl->frame_head, ft = g_ctl->frame_tail;
     uint64_t dh = g_ctl->data_head, dt = g_ctl->data_tail;
     uint64_t data_free = (uint64_t)WF_DATA_SIZE - (dh - dt);
     if ((fh - ft) < WF_FRAME_CAP && data_free >= len) {
         uint32_t off = (uint32_t)(dh % WF_DATA_SIZE);
-        uint32_t first = (uint32_t)std::min<uint64_t>(len, WF_DATA_SIZE - off);
-        memcpy(g_buf + WF_DATA_OFF + off, pixels, first);
-        if (first < len) memcpy(g_buf + WF_DATA_OFF, pixels + first, len - first);
+        uint8_t* data_base = g_buf + WF_DATA_OFF;
+        for (uint32_t y = 0; y < out_h; ++y) {
+            uint32_t dstpos = (uint32_t)((dh + (uint64_t)y * row_bytes) % WF_DATA_SIZE);
+            uint32_t first = (uint32_t)std::min<uint64_t>(row_bytes, WF_DATA_SIZE - dstpos);
+            const uint8_t* srcrow = pixels + ((size_t)(by0 + (int32_t)y) * w + (size_t)bx0) * 4;
+            memcpy(data_base + dstpos, srcrow, first);
+            if (first < row_bytes) memcpy(data_base, srcrow + first, row_bytes - first);
+        }
         MemoryBarrier();
         InterlockedExchange64((volatile LONG64*)&g_ctl->data_head, (LONG64)(dh + len));
         WfFrameDesc d{};
         d.type = WF_FRAME_FULL; d.format = WF_FMT_BGRA8; d.window_id = hwnd;
-        (void)content_w; (void)content_h;
-        d.seq = (uint32_t)(fh + 1); d.width = w; d.height = h;
-        d.content_w = (uint32_t)bbox_w; d.content_h = (uint32_t)bbox_h;
+        d.seq = (uint32_t)(fh + 1); d.width = out_w; d.height = out_h;
+        d.content_w = out_w; d.content_h = out_h;
         d.data_off = off; d.data_len = len;
         d.wx = wrext.left; d.wy = wrext.top; d.ww = wrext.right - wrext.left; d.wh = wrext.bottom - wrext.top;
         d.cx = (int32_t)cx; d.cy = (int32_t)cy; d.cw = (int32_t)crect.right; d.ch = (int32_t)crect.bottom;
         d.timestamp_ms = GetTickCount64();
-        (void)vis_x; (void)vis_y;
-        d.vis_x = ox; d.vis_y = oy; d.tex_x = tex_x; d.tex_y = tex_y;
+        d.vis_x = 0; d.vis_y = 0; d.tex_x = tex_x; d.tex_y = tex_y;
         int32_t kmh = std::max<int32_t>(0, std::min<int32_t>(menu_h, (int32_t)cy));
-        d.def_x = ox + (int32_t)cx;
-        d.def_y = oy + (int32_t)cy - kmh;
-        int32_t def_w = (int32_t)crect.right;
-        int32_t avail_w = (ox + bbox_w) - d.def_x;
-        if (avail_w > 0 && def_w > avail_w) def_w = avail_w;
+        d.def_x = (int32_t)cx;
+        if (d.def_x >= (int32_t)out_w) d.def_x = 0;
+        d.def_y = (int32_t)cy - kmh;
+        if (d.def_y < 0) d.def_y = 0;
+        if (d.def_y >= (int32_t)out_h) d.def_y = 0;
+        int32_t avail_w = (int32_t)out_w - d.def_x;
+        int32_t def_w = std::min<int32_t>((int32_t)crect.right, avail_w);
         d.def_w = std::max<int32_t>(1, def_w);
-        int32_t def_h = (int32_t)crect.bottom + kmh;
-        int32_t avail_h = (oy + bbox_h) - d.def_y;
-        if (avail_h > 0 && def_h > avail_h) def_h = avail_h;
-        d.def_h = def_h;
+        int32_t avail_h = (int32_t)out_h - d.def_y;
+        int32_t def_h = std::min<int32_t>((int32_t)crect.bottom + kmh, avail_h);
+        d.def_h = std::max<int32_t>(1, def_h);
         uint8_t* dst = g_buf + WF_FRAME_OFF + (fh % WF_FRAME_CAP) * WF_FRAME_SIZE;
         memcpy(dst, &d, WF_FRAME_SIZE);
         MemoryBarrier();
@@ -234,17 +265,23 @@ struct WinInfo {
     RECT caret{0, 0, 0, 0};   /* text caret rect in client coords */
     bool has_caret = false;
     int menu_h = 0;           /* Windows menu-bar height (visible-frame coords) */
+    uint16_t min_w = 0, min_h = 0; /* WM_GETMINMAXINFO outer tracking minimum, 0 = none */
+    uint16_t max_w = 0, max_h = 0; /* WM_GETMINMAXINFO outer tracking maximum, 0 = none */
     int missing_count = 0;    /* grace counter for transient disappearance during minimize/restore */
 };
 
 static std::map<HWND, WinInfo> g_wins;
 static CRITICAL_SECTION g_wins_cs;
 
+/* Shell/desktop chrome and transient composition helpers are not user applications. Console
+ * windows (ConsoleWindowClass: cmd/PowerShell) and UWP/UMA hosts (ApplicationFrameWindow) are
+ * intentionally allowed; the capture path falls back to single-window PrintWindow when WGC
+ * cannot create an item for a console/UWP HWND. */
 static bool excluded_class(const std::wstring& cls) {
     static const wchar_t* bad[] = {
         L"Progman", L"Shell_TrayWnd", L"WorkerW", L"Shell_SecondaryTrayWnd",
-        L"ApplicationFrameWindow", L"Windows.UI.Core.CoreWindow", L"TaskListThumbnailWnd",
-        L"ConsoleWindowClass", L"tooltips_class32", L"ForegroundStaging", L"SysShadow", L"Windows.UI.Composition.DesktopWindowContentBridge"
+        L"Windows.UI.Core.CoreWindow", L"TaskListThumbnailWnd",
+        L"tooltips_class32", L"ForegroundStaging", L"SysShadow", L"Windows.UI.Composition.DesktopWindowContentBridge"
     };
     for (auto* b : bad) if (wcscmp(cls.c_str(), b) == 0) return true;
     return false;
@@ -262,6 +299,29 @@ static int query_menu_height(HWND hwnd, const RECT& fb, const POINT& cp) {
     return mh;
 }
 
+/* Ask the window for its WM_GETMINMAXINFO tracking limits. Fixed windows (no WS_THICKFRAME)
+ * are not resizable by the user and need no limits. The message is sent with a short timeout
+ * so one hung application cannot stall the watcher thread. Values are outer-window pixels. */
+static void query_track_limits(HWND hwnd, bool resizable, WinInfo& wi) {
+    wi.min_w = wi.min_h = wi.max_w = wi.max_h = 0;
+    if (!resizable) return;
+    MINMAXINFO mmi{};
+    DWORD_PTR msg_result = 0;
+    /* SendMessageTimeoutW's return value reports delivery; the window's message result is
+     * commonly 0 for WM_GETMINMAXINFO, so only delivery is checked. */
+    if (!SendMessageTimeoutW(hwnd, WM_GETMINMAXINFO, 0, (LPARAM)&mmi,
+                             SMTO_ABORTIFHUNG | SMTO_BLOCK, 30, &msg_result))
+        return;
+    auto to_u16 = [](LONG v) -> uint16_t {
+        if (v <= 0 || v > 65535) return 0;
+        return (uint16_t)v;
+    };
+    wi.min_w = to_u16(mmi.ptMinTrackSize.x);
+    wi.min_h = to_u16(mmi.ptMinTrackSize.y);
+    wi.max_w = to_u16(mmi.ptMaxTrackSize.x);
+    wi.max_h = to_u16(mmi.ptMaxTrackSize.y);
+}
+
 static bool get_window_info(HWND hwnd, WinInfo& wi) {
     if (!IsWindow(hwnd) || !IsWindowVisible(hwnd)) return false;
     const bool minimized = IsIconic(hwnd) != FALSE;
@@ -271,6 +331,7 @@ static bool get_window_info(HWND hwnd, WinInfo& wi) {
     const bool is_dialog = (wcls == L"#32770"); // modal dialog / message box, often empty title
     LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    bool resizable = (style & WS_THICKFRAME) != 0;
     int tl = GetWindowTextLengthW(hwnd);
     // Popups rendered as transient Gtk.Popover overlays:
     //  - standard Win32 menus (#32768) / ComboBox drop-down lists (ComboLBox)
@@ -326,8 +387,18 @@ static bool get_window_info(HWND hwnd, WinInfo& wi) {
             }
         }
     }
+    if (resizable && !is_menu) {
+        query_track_limits(hwnd, true, wi);
+        /* Some "fixed" dialogs keep WS_THICKFRAME but pin both tracking axes to one size. */
+        if (wi.min_w && wi.max_w && wi.min_w >= wi.max_w &&
+            wi.min_h && wi.max_h && wi.min_h >= wi.max_h) {
+            wi.min_w = wi.min_h = wi.max_w = wi.max_h = 0;
+            resizable = false;
+        }
+    }
     wi.flags = WF_EVTF_VISIBLE;
     if (is_menu) wi.flags |= WF_EVTF_POPUP;
+    if (resizable && !is_menu) wi.flags |= WF_EVTF_RESIZABLE;
     if (IsIconic(hwnd)) wi.flags |= WF_EVTF_MINIMIZED;
     if (IsZoomed(hwnd)) wi.flags |= WF_EVTF_MAXIMIZED;
     wi.dpi = 96;
@@ -347,6 +418,8 @@ static void fill_event(WfEvent& e, uint32_t type, const WinInfo& w, uint32_t ext
     e.cx = w.client_origin.x - w.frame_origin.x; e.cy = w.client_origin.y - w.frame_origin.y;
     e.cw = w.cw; e.ch = w.ch;
     e.menu_h = w.menu_h;
+    e.min_w = w.min_w; e.min_h = w.min_h;
+    e.max_w = w.max_w; e.max_h = w.max_h;
     e.dpi = w.dpi;
     if (w.has_caret) {
         e.caret_x = w.caret.left; e.caret_y = w.caret.top;
@@ -524,9 +597,22 @@ static void handle_input(const WfInputEvent& ev) {
         }
         case WF_INPUT_MOUSE_WHEEL: {
             if (!IsWindow(hwnd)) break;
+            /* Bracket the wheel with the modifiers held by the Linux pointer event so
+             * Ctrl+wheel zoom and Shift/Alt+wheel reach the same application shortcuts as
+             * native Windows input. Key events are injected in the same SendInput stream
+             * immediately before/after the wheel event. */
+            const bool ctrl = (ev.flags & WF_INPUTF_CTRL) != 0;
+            const bool shift = (ev.flags & WF_INPUTF_SHIFT) != 0;
+            const bool alt = (ev.flags & WF_INPUTF_ALT) != 0;
+            if (ctrl) inject_key(VK_CONTROL, false, false);
+            if (shift) inject_key(VK_SHIFT, false, false);
+            if (alt) inject_key(VK_MENU, false, false);
             INPUT in{}; in.type = INPUT_MOUSE; in.mi.dwFlags = MOUSEEVENTF_WHEEL;
             in.mi.mouseData = (DWORD)ev.a;
             SendInput(1, &in, sizeof(in));
+            if (alt) inject_key(VK_MENU, true, false);
+            if (shift) inject_key(VK_SHIFT, true, false);
+            if (ctrl) inject_key(VK_CONTROL, true, false);
             break;
         }
         default: break;
@@ -667,7 +753,18 @@ static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task) {
         return;
     }
 
-    SizeInt32 sz{}; item->get_Size(&sz);
+    SizeInt32 item_sz{}; item->get_Size(&item_sz);
+    SizeInt32 sz = item_sz;
+    // Use a monitor-sized fixed frame pool so ordinary window resizes/maximize transitions
+    // never need an expensive Direct3D11CaptureFramePool::Recreate per resize step. We only grow
+    // the pool if a window item exceeds it.
+    {
+        int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if (vw > 0 && vh > 0) {
+            sz.Width = std::max<INT32>(sz.Width, vw + 64);
+            sz.Height = std::max<INT32>(sz.Height, vh + 64);
+        }
+    }
     const wchar_t* pool_cls = L"Windows.Graphics.Capture.Direct3D11CaptureFramePool";
     HSTRING hPool = nullptr; WindowsCreateString(pool_cls, (UINT32)wcslen(pool_cls), &hPool);
     IInspectable* factory = nullptr;
@@ -723,7 +820,7 @@ static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task) {
     if (FAILED(hr) || !session) { fail("StartCapture", hr); pool->Release(); item->Release(); interop->Release(); insp->Release(); ctx->Release(); d3d->Release(); capture_done(hwnd, task.get()); return; }
     logmsg("capture started hwnd=%p size=%dx%d", (void*)hwnd, (int)sz.Width, (int)sz.Height);
     SizeInt32 pool_sz = sz;
-    SizeInt32 logged_cs{-1, -1};
+    SizeInt32 logged_item{-1, -1};
 
     ID3D11Texture2D* staging = nullptr;
     std::vector<uint8_t> cur, prev;
@@ -740,18 +837,17 @@ static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task) {
     while (!task->stop) {
         if (!IsWindow(hwnd) || !IsWindowVisible(hwnd)) break;
         if (IsZoomed(hwnd)) break; // maximized windows use single-window PrintWindow (full bottom rows)
-        // A window resize changes the WGC item size. The existing frame pool keeps its old
-        // dimensions (and stops delivering usable frames) until Recreate() is called.
+        // Window resize changes the item size, but our pool is fixed monitor-sized and stays valid
+        // as long as the item fits; only grow/recreate if the window becomes larger than the pool.
         SizeInt32 isz{};
-        if (SUCCEEDED(item->get_Size(&isz)) && isz.Width > 0 && isz.Height > 0 &&
-            (isz.Width != pool_sz.Width || isz.Height != pool_sz.Height)) {
-            HRESULT hrR = pool->Recreate(rtDevice, DirectXPixelFormat_B8G8R8A8UIntNormalized, kPoolBuffers, isz);
-            logmsg("capture hwnd=%p pool recreate %dx%d -> %dx%d hr=0x%08lx", (void*)hwnd,
-                   (int)pool_sz.Width, (int)pool_sz.Height, (int)isz.Width, (int)isz.Height, (unsigned long)hrR);
-            if (SUCCEEDED(hrR)) {
-                pool_sz = isz;
-                prev.clear();
-                last_sent = 0;
+        if (SUCCEEDED(item->get_Size(&isz)) && isz.Width > 0 && isz.Height > 0) {
+            (void)logged_item;
+            if (isz.Width > pool_sz.Width || isz.Height > pool_sz.Height) {
+                SizeInt32 want{std::max<INT32>(pool_sz.Width, isz.Width), std::max<INT32>(pool_sz.Height, isz.Height)};
+                HRESULT hrR = pool->Recreate(rtDevice, DirectXPixelFormat_B8G8R8A8UIntNormalized, kPoolBuffers, want);
+                logmsg("capture hwnd=%p pool grow %dx%d -> %dx%d hr=0x%08lx", (void*)hwnd,
+                       (int)pool_sz.Width, (int)pool_sz.Height, (int)want.Width, (int)want.Height, (unsigned long)hrR);
+                if (SUCCEEDED(hrR)) { pool_sz = want; prev.clear(); last_sent = 0; }
             }
         }
         IDirect3D11CaptureFrame* frame = nullptr;
@@ -759,11 +855,6 @@ static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task) {
         if (FAILED(hr) || !frame) { Sleep(1); continue; }
         ++seen_frames;
         SizeInt32 cs{}; frame->get_ContentSize(&cs);
-        if (cs.Width != logged_cs.Width || cs.Height != logged_cs.Height) {
-            logged_cs = cs;
-            logmsg("capture hwnd=%p frame content size=%dx%d item=%dx%d tex=%dx%d", (void*)hwnd,
-                   (int)cs.Width, (int)cs.Height, (int)pool_sz.Width, (int)pool_sz.Height, width, height);
-        }
         IDirect3DSurface* surf = nullptr;
         hr = frame->get_Surface(&surf);
         if (SUCCEEDED(hr) && surf) {
@@ -1112,6 +1203,8 @@ static void watcher_thread() {
                 bool changed = o.title != w.title || memcmp(&o.rect, &w.rect, sizeof(RECT)) != 0 ||
                                o.cw != w.cw || o.ch != w.ch || o.client_origin.x != w.client_origin.x ||
                                o.client_origin.y != w.client_origin.y || o.menu_h != w.menu_h ||
+                               o.min_w != w.min_w || o.min_h != w.min_h ||
+                               o.max_w != w.max_w || o.max_h != w.max_h ||
                                o.flags != w.flags || caret_changed;
                 if (changed) {
                     o = w;
@@ -1324,8 +1417,24 @@ int main(int argc, char** argv) {
     std::thread(clipboard_thread).detach();
 
     for (;;) {
+        // Drain the command ring in a batch and coalesce bursty resize targets: during a live
+        // drag the client may enqueue several SET_RECTs while Windows is busy relaying out.
+        // Executing every stale intermediate size makes the window visibly chase old sizes;
+        // keeping only the newest target per HWND makes it jump straight to the latest geometry.
+        std::vector<WfCommand> batch;
+        std::map<uint64_t, size_t> last_rect;
+        batch.reserve(32);
         WfCommand cmd{};
-        while (cmd_pop(cmd)) {
+        while (batch.size() < 256 && cmd_pop(cmd)) {
+            if (cmd.type == WF_CMD_WINDOW_SET_RECT) {
+                auto it = last_rect.find(cmd.window_id);
+                if (it != last_rect.end()) batch[it->second].type = 0; // superseded older target
+                last_rect[cmd.window_id] = batch.size();
+            }
+            batch.push_back(cmd);
+        }
+        for (auto& cmd : batch) {
+            if (cmd.type == 0) continue;
             HWND hwnd = (HWND)(uintptr_t)cmd.window_id;
             switch (cmd.type) {
                 case WF_CMD_CAPTURE_START: start_capture(hwnd); break;
@@ -1366,7 +1475,18 @@ int main(int argc, char** argv) {
                 }
                 case WF_CMD_WINDOW_SET_RECT: {
                     if (!IsWindow(hwnd)) break;
+                    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                    if (!(style & WS_THICKFRAME)) {
+                        logmsg("window set rect ignored fixed-size hwnd=%p req=%dx%d", (void*)hwnd, cmd.c, cmd.d);
+                        break;
+                    }
                     int nx = cmd.a, ny = cmd.b, nw = cmd.c, nh = cmd.d;
+                    WinInfo lim;
+                    query_track_limits(hwnd, true, lim);
+                    if (lim.min_w && nw < lim.min_w) nw = lim.min_w;
+                    if (lim.min_h && nh < lim.min_h) nh = lim.min_h;
+                    if (lim.max_w && nw > lim.max_w) nw = lim.max_w;
+                    if (lim.max_h && nh > lim.max_h) nh = lim.max_h;
                     if (nw < 120 || nh < 80) { logmsg("window set rect ignored hwnd=%p invalid %dx%d", (void*)hwnd, nw, nh); break; }
                     if (IsIconic(hwnd) || IsZoomed(hwnd)) ShowWindow(hwnd, SW_RESTORE);
                     RECT before{}; GetWindowRect(hwnd, &before);

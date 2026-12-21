@@ -1,6 +1,0 @@
-magic=WFBUF001 version=1 buffer_id=77 pages=16384 page_size=4096 size_mb=64
-0 0x222d
-1 0xa503
-2 0xc297
-3 0xf201
-4 0x7e368

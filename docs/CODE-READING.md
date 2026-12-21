@@ -241,7 +241,7 @@ autoRules=<base64 JSON>
 
 - 通用：`GtkApplication *gtk_app`、`GtkWindow *window`、`WfSettings settings`、`notebook`、`log_view/log_buffer`、`status_label`。
 - 应用页：`apps`（全部 `AppInfo*`）、`selected_app`、搜索框、列表、计数标签、刷新/启动按钮、`busy`。
-- 设置页：`set_domain/set_repo/set_use_winferry/set_titlebar/set_minimize`。
+- 设置页：`set_domain/set_repo/set_use_winferry/set_titlebar/set_forward_all/set_minimize`。
 - USB 页：`usb_domain`、`usb_list`、`usb_status`、`usb_rows`、`usb_rules`、`usb_prev_bindings`、`usb_attempted`、`usb_signature`、`usb_updating/usb_busy`、`usb_timer`。
 
 `Control` 定义里没有隐藏的 C++ 成员，全是 C 指针和布尔值，阅读时可以直接在 `main.c` 的 `on_activate()` 里看到它们在哪里初始化。
@@ -277,7 +277,7 @@ autoRules=<base64 JSON>
   - 如果已有客户端且标题栏模式一致，直接返回 TRUE；
   - 否则先停旧的；
   - `find_client_binary()` 按顺序找：当前可执行文件同目录（安装到 `~/.local/bin` 时最方便）、`repoDir/linux/build/client/winferry-client`、`repoDir/linux/build/winferry-client`、`repoDir/build/winferry-client`、`~/.local/bin/winferry-client`、`PATH`；
-  - 用 `wf_spawn_detached_bash()` 启动一段 bash：设置 `GDK_BACKEND`（默认 `wayland`，若已是 `x11` 保持）、Wayland 时设置 `WAYLAND_DISPLAY/XDG_RUNTIME_DIR` 并 `unset DISPLAY`、`GTK_IM_MODULE` 默认 `ibus`、尽量补 `IBUS_ADDRESS`，然后 `exec winferry-client --match-file ... --domain ... [--windows-titlebar] >> client.log 2>&1`；
+  - 用 `wf_spawn_detached_bash()` 启动一段 bash：设置 `GDK_BACKEND`（默认 `wayland`，若已是 `x11` 保持）、Wayland 时设置 `WAYLAND_DISPLAY/XDG_RUNTIME_DIR` 并 `unset DISPLAY`、`GTK_IM_MODULE` 默认 `ibus`、尽量补 `IBUS_ADDRESS`，然后 `exec winferry-client --match-file ... --domain ... [--windows-titlebar] [--forward-all] >> client.log 2>&1`；`--forward-all` 对应设置页的“直接转发所有 Windows 窗口”，客户端会忽略匹配关键字转发所有符合条件的普通顶层窗口；
   - 把孙进程 PID 写入 `client.pid`，记日志。
 - `control_set_forwarding(c, enabled)`：主界面“窗口直通：开/关”切换回调。更新设置并保存、刷新提示文字；开启时确保客户端运行，关闭时停止客户端。
 
@@ -477,6 +477,7 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
 ```text
 --match SUBSTR            单个匹配子串
 --match-file PATH         每行一个匹配子串，热重载
+--forward-all             忽略匹配关键字，直接转发所有普通顶层窗口
 --windows-titlebar        无边框，显示完整 Windows 窗口（包含 Windows 标题栏）
 --domain NAME             虚拟机名 / QEMU 命令行 guest 标签（默认 win10-phys）
 --pfn PATH                PFN 表文件（默认优先 QGA guest 文件，再本地 run/shm.txt）
@@ -639,13 +640,13 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
 4. 两种拖动都调用 `begin_host_drag(st)`：
    - `host_dragging=TRUE`，清 `host_align_active/attempts/pending`，Picture 设 `FILL`；
    - 移除 settle 定时器，装 260ms 的 `drag_timeout`；
-   - 拖动期间每次 configure 会刷新这个 260ms 超时，所以即使 Wayland 不把鼠标释放事件发给客户端，停止移动 260ms 后也会自动结束拖动状态；正常鼠标释放时 `on_click_released` 也会立即 `wf_clear_host_drag`。
+   - 拖动期间每次 configure 会刷新这个 90ms 超时，所以即使 Wayland 不把鼠标释放事件发给客户端，停止移动 90ms 后也会自动结束拖动状态；正常鼠标释放时 `on_click_released` 也会立即 `wf_clear_host_drag`。
 5. 拖动开始后 `resize.c` 的实时更新逻辑接管。
 
 #### 光标与拖动状态
 
 - `set_picture_cursor()` 调 `gtk_widget_set_cursor_from_name(picture, name)`；边缘对应 `ns-resize/ew-resize/nwse-resize/nesw-resize`。
-- `wf_clear_host_drag()` 在 `resize.c`，清除状态并安排 110ms 后的最终对齐。
+- `wf_clear_host_drag()` 在 `resize.c`，清除状态并安排 60ms 后的最终对齐。
 
 #### IME 候选窗锚定
 
@@ -680,7 +681,7 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
   - 如果 pending 目标与当前 guest `cw/ch` 完全相同，清 pending 不发送；
   - 否则把 pending 变成 `req_active`，记录 `last_resize_request_us`，用当前 `ev` 的 `ww-cw`/`wh-ch` 算外框尺寸，`wf_app_command(WF_CMD_WINDOW_SET_RECT, wid, ev.wx, ev.wy, outer_w, outer_h)` 发送，装 500ms 超时并写 `resize request` 日志。
 - `live_resize_cb`：读取最新 Picture 目标写入 pending 并尝试发送；1ms 合并后执行，避免一次 configure 发两个方向事件时重复计算。
-- `final_resize_cb`（settle）：停止 110ms 后执行。设置 `host_align_active=TRUE`、尝试次数 0，计算最终目标写入 pending：
+- `final_resize_cb`（settle）：停止 60ms 后执行。设置 `host_align_active=TRUE`、尝试次数 0，计算最终目标写入 pending：
   - 若目标已等于当前 guest 尺寸，调 `align_guest_to_host()`；
   - 否则 `host_align_attempts=1` 并尝试发送。
 - `align_guest_to_host(st)`：
@@ -694,9 +695,9 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
 
 1. 窗口未映射或当前时间在 `ignore_configure_until_us` 内返回（自己调用 `set_default_size`/最大化产生的 configure 不回声）。
 2. 初始 fit 未完成返回。
-3. `host_dragging` 时刷新 `drag_timeout` 260ms。
+3. `host_dragging` 时刷新 `drag_timeout` 90ms。
 4. 调 `wf_schedule_live_resize(st,1)`：清对齐状态，Picture 设 `FILL`，重置 1ms 的 live 定时器。
-5. 调 `wf_schedule_final_resize(st,110)`：重置 settle 定时器。因此只要 configure 持续到来，对齐就不会执行；停止 110ms 后才进入最终对齐。
+5. 调 `wf_schedule_final_resize(st,60)`：重置 settle 定时器。因此只要 configure 持续到来，对齐就不会执行；停止 60ms 后才进入最终对齐。
 
 #### 几何变化入口 `wf_win_geometry_changed(st, source)`
 
@@ -707,7 +708,7 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
   - 否则保持 in-flight（旧 watcher 事件不能提前释放槽位），只打 debug `resize progress`。
 - 只有在确认之后（`!req_active`）才 `send_pending_if_possible` 和 `align_guest_to_host`。
 - 最后 `maybe_auto_fit()`：只有距离上一次宿主 resize 请求和宿主交互都超过 4 秒、不在忽略期、非拖动/最大化/对齐/定时器状态，且 Picture 与显示尺寸差超过 96px 时，才调用 `wf_fit_linux_window_to_guest()` 跟随 guest 自主改尺寸，并设置 2 秒抑制期。宿主拖动/对齐期间 Windows 的尾部尺寸事件可能晚到，绝不能立刻把宿主窗口改回中间尺寸。
-- 发送节流与确认：`send_pending_if_possible()` 以约 35ms 最小间隔发送（约 28Hz），避免高频 `SetWindowPos` 把 Keil/SOLIDWORKS 这类重窗口拖到“未响应”；在途请求 260ms 无确认会清槽并发送最新 pending；若目标与当前 guest 尺寸只差 ≤2px，额外用 30ms 的 `ack_check_cb` 主动确认（避免 Windows 吸收 1px 调整导致永远收不到几何变化）。
+- 发送节流与确认：`send_pending_if_possible()` 以约 12ms 最小间隔发送；仍然只保留单在途请求，代理处理完 `SetWindowPos` 会立即推 `WINDOW_UPDATE` 确认，实测连续拖动几何更新约 25–30Hz；在途请求 260ms 无确认会清槽并发送最新 pending；若目标与当前 guest 尺寸只差 ≤2px，额外用 30ms 的 `ack_check_cb` 主动确认（避免 Windows 吸收 1px 调整导致永远收不到几何变化）。
 - 代理侧 `case WF_CMD_WINDOW_SET_RECT`：`SetWindowPos` 成功后立刻 `get_window_info(hwnd, wi)` 更新 `g_wins` 并推一条 `WF_EVT_WINDOW_UPDATE`，确认延迟从 watcher 的百毫秒级降到几毫秒，真实 Wayland 拖动不再每 500ms 才发一次请求。
 - 宿主侧退出最大化/全屏：`wf_handle_host_unmaximized()` 清掉本地 `guest_maximized` 和未完成的重排定时器、把 Picture 切回 `FILL`、发 `WF_CMD_WINDOW_RESTORE`，并立即按宿主当前 Picture 尺寸发起实时重排，让 guest 恢复到与宿主一致的普通尺寸（包括拖到半屏/角落的分屏尺寸）；只靠合成器改窗口而不同步 guest 时 Windows 窗口仍最大化，`wf_update_content_fit()` 会按宽高比用 `CONTAIN` 产生大黑边。
 - 宿主侧最大化/全屏同步：`wf_handle_host_maximized()` 把本地状态置为最大化并设置 `guest_maximize_pending`（在 guest 真正最大化前先保持 `FILL` 避免用旧尺寸计算出 `CONTAIN`），发 `WF_CMD_WINDOW_MAXIMIZE`；guest 的 `MAXIMIZED` 事件到达后清掉 pending，再按实际的宿主/guest 宽高比决定 `FILL`/`CONTAIN`。
@@ -832,11 +833,11 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
    - 最大化/全屏窗口（`IsZoomed`）改用**单窗口** `PrintWindow(..., PW_RENDERFULLCONTENT)` 路径（`capture_gdi_fallback(..., zoom_only=true)`，不直接抓屏，不会把上面的弹窗/对话框重复录进父窗口画面）；Win10 的 WGC 对最大化窗口纹理底部会少约 7 行（状态栏文字下半截被裁掉），而 PrintWindow 的 WR 大小 DIB 里可见内容完整位于 `(fb-wr)` 偏移、尺寸 `fb`（1920x1040），可拿到完整像素；还原普通窗口后再切回 WGC；菜单 `#32768` 的 GDI 回退也使用单窗口 PrintWindow；
    - 创建 D3D11 device、`GraphicsCaptureItem`（`IGraphicsCaptureItemInterop::CreateForWindow`）和 `Direct3D11CaptureFramePool`（B8G8R8A8UIntNormalized）；
    - 循环：
-     - 如果 `item->get_Size()` 的宽高与 `pool_sz` 不同，调用 `pool->Recreate(...)`，清空上一帧缓存 `prev`、重置发送节流；
+     - FramePool 创建为固定的监视器尺寸（虚拟屏幕 +64px 余量，如 `1984x1144`），普通窗口 resize/最大化不再每次 `pool->Recreate`；只有窗口 item 尺寸超过固定池时才扩大并 Recreate。帧仍按 `frame->get_ContentSize()` / alpha 内容区域处理；
      - `TryGetNextFrame`，取回 D3D11 texture，创建 staging texture 并 `CopyResource`/`Map`；
      - 与 `prev` 做整帧 `memcmp`（跳过未变化帧；`task->force` 时强制发送）；
      - 变化时拷贝到 `cur`，读当前 `GetWindowRect`、`DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)`、`GetClientRect`、`ClientToScreen` 计算可见窗口尺寸、客户区偏移和纹理原点；
-     - `frame_push(hwnd, cur, width, height, content_w, content_h, wr, cr, cx, cy, vis_x, vis_y, tex_x, tex_y, menu_h)` 写入帧环：通过扫描纹理 alpha 通道得到不透明内容包围盒 `(vis_x,vis_y,content_w,content_h)`（普通窗口和最大化窗口的 DWM 内缩不同，最大化可能顶部内缩 1/8px、底部少 7px，不能写死 `(0,0)`），`cx/cy = cp - fb.origin`，`tex_x/y = fb.left/top`；默认模式的 `def_x=vis_x+cx`、`def_y=vis_y+cy-menu_h`、`def_w=cw`、`def_h=ch+menu_h`（保留菜单栏，去掉标题栏，并裁剪到不透明区域内）（如果环满设置 `force` 下帧再试并记 dropped）。
+     - `frame_push(...)` 现在只把 alpha 不透明包围盒范围内的像素逐行写入共享数据环（`width/height/content_w/h` 即裁剪后的尺寸，`vis_x=vis_y=0`），默认模式的 `def_x=cx`、`def_y=cy-menu_h` 相对裁剪后的纹理计算；这样固定大池下的小窗口/拖动过程也只传输真实窗口像素，客户端标题栏模式可直接 zero-copy 把 ring payload 交给 `GdkMemoryTexture`，不再逐行复制（如果环满设置 `force` 下帧再试并记 dropped）。
    - 每 5 秒打印 `capture stats ... seen_fps/changed_fps/sent_fps/dropped`。
 7. **主线程命令循环**：
    - 启动 AWE 缓冲区、初始化 `g_ctl` 字段、写 PFN 表（临时文件 + `MoveFileEx` 原子替换）、启动三个线程；
@@ -847,7 +848,7 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
      - `WF_CMD_WINDOW_FOCUS` → `force_foreground`；
      - `WF_CMD_WINDOW_RESTORE` → 若窗口最小化或最大化则 `ShowWindow(SW_RESTORE)`，并立刻 `get_window_info` + 推 `WINDOW_UPDATE` 清掉 `MAXIMIZED` 标志；
      - `WF_CMD_WINDOW_MAXIMIZE` → 窗口最小化则先恢复，再 `ShowWindow(SW_MAXIMIZE)`，立刻推 `WINDOW_UPDATE`；
-     - `WF_CMD_WINDOW_SET_RECT`：校验宽高 ≥120/80，如果最小化或最大化先 `SW_RESTORE`，然后 `SetWindowPos(hwnd, NULL, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE)`，记录 before/after 日志；
+     - `WF_CMD_WINDOW_SET_RECT`：主命令循环每次批量弹出命令，同一 HWND 的多条 `SET_RECT` 只保留最新一条（跳过旧目标），避免重窗口追赶过期尺寸；校验宽高 ≥120/80，如果最小化或最大化先 `SW_RESTORE`，然后 `SetWindowPos(hwnd, NULL, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE)`，记录 before/after 日志；
      - `WF_CMD_HELLO`：在锁内把所有 `g_wins` 重新以 `WINDOW_ADD` 推一遍（用于客户端新连接或匹配词变化）。
    - 每次循环 `Sleep(1)`。
 
@@ -863,7 +864,7 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
 
 1. `protocol/winferry_protocol.h`（C/C++ 结构体与 `_Static_assert` 大小/偏移）；
 2. 代理构建目录里的头文件副本（如果代理在 guest 构建使用的是 `D:\winferry\include\winferry_protocol.h`）；
-3. 客户端的读取逻辑（客户端直接读结构体；若有 Python 工具则还有 `host/winferry/protocol.py`）。
+3. 客户端的读取逻辑（客户端直接读结构体；字段变化时同步更新 `docs/PROTOCOL.md`）。
 
 ### 8.2 拖动缩放后窗口为什么还会动？应该看哪里？
 

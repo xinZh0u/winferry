@@ -1,10 +1,18 @@
 /* GTK4 <-> Windows geometry synchronization.
  *
- * Key idea: the host toplevel follows the pointer/compositor immediately, while Windows is
- * resized live with a single in-flight request and only the newest pending target. Guest
- * frames never call gtk_window_set_default_size(), which removes the feedback loop that used
- * to move the Linux window after a drag ended. After the last configure a short settle timer
- * performs a bounded pixel-alignment pass (no host window movement). */
+ * Design invariants:
+ *   - The host toplevel follows the pointer/compositor immediately. Guest frame pixels never
+ *     call gtk_window_set_default_size(), eliminating the old feedback loop where late Windows
+ *     frames moved the Linux window after a drag ended.
+ *   - Live resize coalesces to the newest target. The client sends SetWindowPos on a short
+ *     throttle without waiting for stale acknowledgements; the Windows agent coalesces bursty
+ *     SET_RECT commands so heavy applications jump straight to the latest geometry.
+ *   - A bounded settle/alignment pass runs shortly after the last configure (currently 60 ms,
+ *     with a 90 ms drag-end timeout) and may adjust the guest by at most a few pixels to match
+ *     the host allocation 1:1. It never moves the host window.
+ *   - Maximize/restore is synchronized in both directions with explicit agent commands, and
+ *     WfView only stretches maximized content once its texture matches the current guest size.
+ */
 #include "wf_client.h"
 #include <stdlib.h>
 
@@ -41,6 +49,19 @@ static void visible_frame_border(const WinState *st, int *bx, int *by) {
     *by = MAX(0, st->ev.cy) + 1;
 }
 
+/* Clamp a guest client target to the Windows window's tracking constraints. The host
+ * uses display-space units (visible frame in titlebar mode, client+menu otherwise), so
+ * convert through the same nonclient offsets used by apply_window_constraints(). */
+static void clamp_guest_target(const WinState *st, int *w, int *h) {
+    if (!st || !st->resizable) return;
+    int extra_w = st->app->windows_titlebar ? MAX(0, st->ev.cx) + 1 : 0;
+    int extra_h = st->app->windows_titlebar ? MAX(0, st->ev.cy) + 1 : MAX(0, st->ev.menu_h);
+    if (st->min_w > 0 && *w < st->min_w - extra_w) *w = MAX(1, st->min_w - extra_w);
+    if (st->min_h > 0 && *h < st->min_h - extra_h) *h = MAX(1, st->min_h - extra_h);
+    if (st->max_w > 0 && *w > st->max_w - extra_w) *w = MAX(1, st->max_w - extra_w);
+    if (st->max_h > 0 && *h > st->max_h - extra_h) *h = MAX(1, st->max_h - extra_h);
+}
+
 static gboolean compute_guest_client_target(const WinState *st, int *out_w, int *out_h) {
     int pw, ph, bx, by;
     pic_size(st, &pw, &ph);
@@ -48,6 +69,7 @@ static gboolean compute_guest_client_target(const WinState *st, int *out_w, int 
     visible_frame_border(st, &bx, &by);
     *out_w = MAX(1, pw - bx);
     *out_h = MAX(1, ph - by);
+    clamp_guest_target(st, out_w, out_h);
     return TRUE;
 }
 
@@ -109,9 +131,13 @@ static gboolean send_throttle_cb(gpointer data) {
 }
 
 static void send_pending_if_possible(WinState *st) {
-    if (!st->initial_fit_done || st->guest_maximized || st->req_active) return;
+    if (!st->initial_fit_done || st->guest_maximized || !st->resizable) {
+        st->pending_active = FALSE;
+        return;
+    }
     if (!st->pending_active) return;
     int want_w = st->pending_cw, want_h = st->pending_ch;
+    clamp_guest_target(st, &want_w, &want_h);
     if (want_w == st->cw && want_h == st->ch) {
         st->pending_active = FALSE;
         return;
@@ -120,7 +146,7 @@ static void send_pending_if_possible(WinState *st) {
      * avoiding a flood that can make heavy Windows apps (Keil/SOLIDWORKS) unresponsive. */
     gint64 throttle_now = now_us();
     gint64 since_last = throttle_now - st->last_resize_request_us;
-    const gint64 min_gap = 35 * 1000;
+    const gint64 min_gap = 12 * 1000;
     if (st->last_resize_request_us && since_last >= 0 && since_last < min_gap) {
         if (!st->send_timeout)
             st->send_timeout = g_timeout_add((guint)((min_gap - since_last + 999) / 1000),
@@ -157,7 +183,7 @@ static void send_pending_if_possible(WinState *st) {
 }
 
 static gboolean align_guest_to_host(WinState *st) {
-    if (!st->initial_fit_done || !st->host_align_active || st->host_dragging ||
+    if (!st->resizable || !st->initial_fit_done || !st->host_align_active || st->host_dragging ||
         st->guest_maximized || st->req_active || st->pending_active || st->settle_timeout ||
         st->live_timeout)
         return FALSE;
@@ -192,6 +218,7 @@ static gboolean align_guest_to_host(WinState *st) {
     st->pending_active = TRUE;
     st->pending_cw = MAX(1, pw - bx);
     st->pending_ch = MAX(1, ph - by);
+    clamp_guest_target(st, &st->pending_cw, &st->pending_ch);
     send_pending_if_possible(st);
     return TRUE;
 }
@@ -199,7 +226,7 @@ static gboolean align_guest_to_host(WinState *st) {
 static gboolean live_resize_cb(gpointer data) {
     WinState *st = data;
     st->live_timeout = 0;
-    if (!st->initial_fit_done ||
+    if (!st->resizable || !st->initial_fit_done ||
         !gtk_widget_get_mapped(GTK_WIDGET(st->window)))
         return G_SOURCE_REMOVE;
     if (st->guest_maximized) {
@@ -227,7 +254,8 @@ void wf_schedule_live_resize(WinState *st, guint delay_ms) {
 static gboolean final_resize_cb(gpointer data) {
     WinState *st = data;
     st->settle_timeout = 0;
-    if (!st->initial_fit_done || st->host_dragging || st->guest_maximized) return G_SOURCE_REMOVE;
+    if (!st->resizable || !st->initial_fit_done || st->host_dragging || st->guest_maximized)
+        return G_SOURCE_REMOVE;
     if (!gtk_widget_get_mapped(GTK_WIDGET(st->window))) return G_SOURCE_REMOVE;
     int tw, th;
     if (!compute_guest_client_target(st, &tw, &th)) return G_SOURCE_REMOVE;
@@ -324,16 +352,17 @@ void wf_on_window_configure(WinState *st) {
         remove_source(&st->fit_timeout);
         st->fit_timeout = g_timeout_add(1, fit_recheck_cb, st);
     }
+    if (!st->resizable) return;
     gint64 now = now_us();
     if (now < st->ignore_configure_until_us) return;
     if (!st->initial_fit_done) return;
     st->last_host_interaction_us = now;
     if (st->host_dragging) {
         remove_source(&st->drag_timeout);
-        st->drag_timeout = g_timeout_add(260, drag_timeout_cb, st);
+        st->drag_timeout = g_timeout_add(90, drag_timeout_cb, st);
     }
     wf_schedule_live_resize(st, 1);
-    wf_schedule_final_resize(st, 110);
+    wf_schedule_final_resize(st, 60);
 }
 
 void wf_clear_host_drag(WinState *st) {
@@ -344,7 +373,7 @@ void wf_clear_host_drag(WinState *st) {
     if (was) {
         st->last_host_interaction_us = now_us();
         wf_client_log("host interaction end %#llx", (unsigned long long)st->wid);
-        if (st->initial_fit_done) wf_schedule_final_resize(st, 110);
+        if (st->initial_fit_done) wf_schedule_final_resize(st, 60);
     }
 }
 
@@ -397,6 +426,9 @@ void wf_update_content_fit(WinState *st) {
     }
 }
 
+/* Sync a Windows maximize/restore transition initiated by the guest (Windows titlebar button,
+ * double-click, etc.) to the host toplevel. The host flag is updated before calling
+ * gtk_window_maximize/unmaximize so notify handlers do not echo the change back to the agent. */
 void wf_set_guest_maximized(WinState *st, gboolean maximized) {
     st->guest_maximized = maximized;
     st->host_align_active = FALSE;
@@ -427,6 +459,10 @@ void wf_set_guest_maximized(WinState *st, gboolean maximized) {
  * the desktop top bar). Ask the agent to SW_RESTORE the guest and immediately resize the
  * guest to the host's chosen size (including half/quarter-screen snap targets), rather than
  * fitting the host back to the guest's old restore rectangle. */
+/* Handle a compositor-initiated unmaximize/unfullscreen (for example dragging a maximized
+ * titlebar down or leaving fullscreen from the desktop shell). The guest is restored via an
+ * explicit agent command, then resized to the host's new normal/snapped target without moving
+ * or fitting the host window back to an old guest restore rectangle. */
 void wf_handle_host_unmaximized(WinState *st) {
     if (!st || !st->guest_maximized) return;
     st->guest_maximized = FALSE;
@@ -454,15 +490,18 @@ void wf_handle_host_unmaximized(WinState *st) {
     wf_app_command(st->app, WF_CMD_WINDOW_RESTORE, st->wid, 0, 0, 0, 0);
     if (st->initial_fit_done) {
         wf_schedule_live_resize(st, 1);
-        wf_schedule_final_resize(st, 110);
+        wf_schedule_final_resize(st, 60);
     }
 }
 
 /* Host maximized/fullscreen by the compositor (e.g. dragging the Windows titlebar to the
  * top edge): maximize the Windows window too so the Windows titlebar reflects the restore
  * state and the guest renders at its full workarea resolution instead of being stretched. */
+/* Handle a compositor-initiated maximize/fullscreen while the guest window is normal: ask the
+ * agent to ShowWindow(SW_MAXIMIZE) so the Windows titlebar state and workarea match the host,
+ * and suppress aspect-fit stretching until the real maximized guest frame arrives. */
 void wf_handle_host_maximized(WinState *st) {
-    if (!st || st->guest_maximized) return;
+    if (!st || st->guest_maximized || !st->resizable) return;
     st->guest_maximized = TRUE;
     st->guest_maximize_pending = TRUE;
     st->host_align_active = FALSE;

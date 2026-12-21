@@ -1,3 +1,10 @@
+/*
+ * Utility implementation for WinFerry Linux binaries.
+ *
+ * wf_run_command() captures stdout/stderr with non-blocking pipes, enforces a wall-clock
+ * timeout, and keeps diagnostics separate from success output. Atomic file writes use a
+ * same-directory temp file + rename so readers never observe partial configuration files.
+ */
 #define _GNU_SOURCE
 #include "wf_util.h"
 
@@ -40,6 +47,9 @@ static gint64 monotonic_ms(void) {
     return (gint64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/* Execute argv[0] directly (no shell) with pipes for stdout/stderr. The child is placed in its
+ * own process group so a timeout can terminate the full process tree cleanly. Output buffers
+ * are always initialized, even on spawn failure/timeout, so callers can safely clear them. */
 WfCmdResult wf_run_command(const char *const *argv, int timeout_ms) {
     WfCmdResult res = {0};
     res.exit_code = -1;

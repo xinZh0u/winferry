@@ -1,4 +1,0 @@
-AWE_HOLD start mb=64 secs=20 out=D:\winferry\spike\awe_hold.txt
-priv_enabled=1
-PFN_FILE D:\winferry\spike\awe_hold.txt pages=16384 first_pfn=0x222d
-AWE_HOLD done

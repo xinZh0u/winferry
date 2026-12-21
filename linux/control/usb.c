@@ -1,5 +1,12 @@
 /* USB page: host device enumeration, live usb-host attach/detach through virsh, stale hostdev
- * cleanup and persistent auto-forward rules (serial first, else VID:PID + product). */
+ * cleanup and persistent auto-forward rules (serial first, else VID:PID + product).
+ *
+ * Device state is read from /sys/bus/usb/devices. libvirt domain XML is edited only through
+ * temporary XML snippets consumed by virsh attach-device/detach-device; auto-forward rules are
+ * persisted in winferry.conf [usb] autoRules and must tolerate unplugged devices so a user can
+ * cancel a rule before the device is inserted again. UI updates are idempotent: refresh rebuilds
+ * rows from the current host devices plus persisted rules and keeps checkboxes consistent.
+ */
 #include "control.h"
 
 #include <string.h>
@@ -441,6 +448,9 @@ static void remove_auto_rule_key(Control *c, const char *key) {
 
 /* ---------------- attach / detach ---------------- */
 
+/* Attach a host USB device live to the running libvirt domain using a minimal <hostdev>
+ * XML snippet. Returns TRUE when virsh accepted the device; UI/auto-forward callers decide how
+ * to update rules/error dialogs. */
 static gboolean attach_device(Control *c, const char *domain, const UsbDevice *d, gboolean automatic) {
     char *addr = g_strdup_printf("%d", d->bus), *devs = g_strdup_printf("%d", d->dev);
     char *xml = hostdev_xml(d->vid, d->pid, addr, devs);
@@ -466,6 +476,8 @@ static gboolean attach_device(Control *c, const char *domain, const UsbDevice *d
     return r.ok;
 }
 
+/* Detach a previously attached host USB device from the live domain. Missing/stale hostdev
+ * entries are treated as an error to the caller, which may then offer cleanup. */
 static gboolean detach_device(Control *c, const char *domain, const UsbDevice *d) {
     char *addr = g_strdup_printf("%d", d->bus), *devs = g_strdup_printf("%d", d->dev);
     char *xml = hostdev_xml(d->vid, d->pid, addr, devs);

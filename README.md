@@ -14,7 +14,7 @@ WinFerry 已经切换为原生程序：
 | **Windows 代理** `winferry-agent` | C++20（项目中唯一 C++ 模块） | Win32 + WGC + WinRT + D3D11：窗口跟踪、抓帧、`SendInput`、剪贴板、命令处理 |
 | **共享内存 helper** `winferry-shm-helper` | C | root 系统服务，向客户端转交 QEMU guest RAM memfd |
 
-旧 Qt6 工具已经移除，由统一的 GTK4 控制中心替代；`host/` 下的 Python 原型与 `run_demo.sh` 仅作为历史行为参考保留，不再是主线入口。
+旧 Qt6 工具和早期 Python 原型已移除；当前主线为纯 C17 + GTK4 的 Linux 工具和 C++20 Windows 代理。English README: [README.en.md](README.en.md)，English manual: [docs/MANUAL.en.md](docs/MANUAL.en.md)。
 
 ## 主要能力
 
@@ -22,10 +22,11 @@ WinFerry 已经切换为原生程序：
 - **统一控制中心**：
   - 应用页：通过 QGA 读取 Windows 开始菜单软件，搜索筛选，以独立 WinFerry 窗口启动；顶部有“窗口直通：开/关”开关。
   - USB 页：列出宿主 USB 设备，通过 libvirt/QEMU `usb-host` 即时转发/断开；支持持久化的“自动直通”规则（未插入设备可查看和取消），自动清理失效 hostdev。
-  - 设置页：虚拟机名、项目目录、窗口直通开关、原生 Windows 标题栏模式、启动后最小化。
+  - 设置页：虚拟机名、项目目录、窗口直通开关、原生 Windows 标题栏模式、直接转发所有 Windows 窗口（忽略匹配关键字）、启动后最小化。
 - **独立转发客户端**：
   - 默认保留 Linux 原生标题栏；`--windows-titlebar` 为无边框并直接显示 Windows 原生标题栏。
   - 拖动缩放实时更新：单在途请求 + 最新待发尺寸，绝不堆积队列；宿主窗口不被 guest 帧反向改尺寸，停止后做有界像素对齐。
+  - 遵守 Windows 缩放限制：固定大小对话框不可缩放；`WM_GETMINMAXINFO` 的最小/最大尺寸限制会同步到 Linux 窗口，代理侧也会拒绝固定窗口改尺寸并钳制越界请求。
   - 弹出菜单/下拉框/MFC 自定义弹出窗口用 `GtkPopover` 渲染并转发鼠标/滚轮。
   - IBus/libpinyin 输入法组合输入，候选窗锚定 Windows `GetGUIThreadInfo().rcCaret`。
   - 剪贴板纯文本双向同步（支持中文 UTF-8）。
@@ -49,8 +50,7 @@ winferry/
 │   ├── linux-env.sh
 │   ├── setup-gtk4-dev-local.sh
 │   └── restart-guest-agent.sh
-├── docs/                     # 项目文档（架构、协议、代码阅读、开发指南）
-└── host/                     # 旧 Python 原型（历史参考）
+└── docs/                     # 项目文档（架构、协议、代码阅读、开发指南、English manual）
 ```
 
 ## 快速开始（Linux）

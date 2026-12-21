@@ -1,5 +1,12 @@
-/* Apps page: enumerate Windows Start Menu shortcuts through QGA, filter/search, launch them
- * in the interactive Windows session, update the match-term file and manage the client. */
+/* Apps page: enumerate Windows Start Menu shortcuts and curated built-in Windows tools through
+ * QGA, filter/search, launch them in the interactive Windows session, update the match-term
+ * file and manage the forwarding client.
+ *
+ * Listing is performed by WF_PS_LIST_APPS (all user Start Menu roots + built-in shortcuts).
+ * Launching runs through a worker thread so the GTK main loop stays responsive while an
+ * elevated helper waits for the GUI process to create its window; results are delivered by
+ * g_idle_add(). The selected shortcut path and arguments remain the single source of truth.
+ */
 #include "control.h"
 #include "scripts_generated.h"
 
@@ -50,6 +57,8 @@ static int cmp_apps(gconstpointer pa, gconstpointer pb) {
     return r ? r : g_utf8_collate(a->lnk, b->lnk);
 }
 
+/* Run WF_PS_LIST_APPS via QGA, decode the base64 JSON array, filter unsupported targets, and
+ * populate a sorted GPtrArray of AppInfo. Ownership of every AppInfo moves to the caller. */
 static gboolean fetch_windows_apps(Control *c, const char *domain, GPtrArray *apps, char **error) {
     char *out = NULL, *e = NULL;
     if (!wf_qga_exec_powershell(domain, WF_PS_LIST_APPS, &out, &e, 15000)) {
@@ -252,6 +261,10 @@ static void add_match_terms(Control *c, GPtrArray *new_terms) {
     (void)c;
 }
 
+/* Launch a shortcut in the interactive Windows admin session. The inner PowerShell script is
+ * wrapped in a temporary scheduled task because QGA commands run in Session 0 and cannot create
+ * desktop windows; the outer helper polls for the first new foreground window and returns its
+ * title/class/pid. */
 static gboolean launch_windows_shortcut(const char *domain, const char *lnk,
                                         char **window_title, char **error) {
     char *lnk64 = base64_utf8(lnk);
