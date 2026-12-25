@@ -18,8 +18,12 @@
 void control_append_log(Control *c, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    char *msg = g_strdup_vprintf(fmt, ap);
+    char *raw = g_strdup_vprintf(fmt, ap);
     va_end(ap);
+    /* Never feed unvalidated bytes from QGA/virsh diagnostics to GtkTextBuffer or the
+     * terminal: GTK asserts on invalid UTF-8 and can leave the buffer inconsistent. */
+    char *msg = wf_text_to_utf8(raw, strlen(raw));
+    g_free(raw);
     GDateTime *now = g_date_time_new_now_local();
     char *ts = g_date_time_format(now, "%H:%M:%S");
     g_date_time_unref(now);
@@ -29,9 +33,7 @@ void control_append_log(Control *c, const char *fmt, ...) {
         gtk_text_buffer_get_end_iter(c->log_buffer, &end);
         gtk_text_buffer_insert(c->log_buffer, &end, line, -1);
         gtk_text_buffer_get_end_iter(c->log_buffer, &end);
-        GtkTextMark *mark = gtk_text_buffer_create_mark(c->log_buffer, NULL, &end, FALSE);
-        gtk_text_view_scroll_to_mark(GTK_TEXT_VIEW(c->log_view), mark, 0.0, TRUE, 0.0, 1.0);
-        gtk_text_buffer_delete_mark(c->log_buffer, mark);
+        gtk_text_view_scroll_to_iter(GTK_TEXT_VIEW(c->log_view), &end, 0.0, TRUE, 0.0, 1.0);
     }
     fputs(line, stderr);
     fflush(stderr);
@@ -43,8 +45,10 @@ void control_append_log(Control *c, const char *fmt, ...) {
 void control_set_status(Control *c, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    char *msg = g_strdup_vprintf(fmt, ap);
+    char *raw = g_strdup_vprintf(fmt, ap);
     va_end(ap);
+    char *msg = wf_text_to_utf8(raw, strlen(raw));
+    g_free(raw);
     if (c->status_label) gtk_label_set_text(GTK_LABEL(c->status_label), msg);
     g_free(msg);
 }

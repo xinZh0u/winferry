@@ -158,7 +158,9 @@ char *wf_cmd_result_error_text(const WfCmdResult *r) {
     if (r->timeout) return g_strdup("command timed out");
     const char *e = (r->err && *r->err) ? r->err : ((r->out && *r->out) ? r->out : NULL);
     if (e) {
-        char *copy = g_strdup(e);
+        /* virsh/libvirt diagnostics are locale encoded (often GBK on this host), so convert
+         * them to UTF-8 before they reach GTK labels or log buffers. */
+        char *copy = wf_text_to_utf8(e, strlen(e));
         g_strstrip(copy);
         return copy;
     }

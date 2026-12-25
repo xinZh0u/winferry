@@ -34,7 +34,8 @@ static char *base64_utf8(const char *s) {
 }
 
 static void show_error_async(Control *c, const char *title, const char *detail) {
-    char *msg = g_strdup(detail ? detail : "未知错误");
+    const char *raw = detail ? detail : "未知错误";
+    char *msg = wf_text_to_utf8(raw, strlen(raw));
     g_strstrip(msg);
     if (strlen(msg) > 1200) {
         /* Keep the dialog readable even if a guest tool prints a wall of diagnostic text. */
