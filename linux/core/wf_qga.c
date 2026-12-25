@@ -128,8 +128,10 @@ gboolean wf_qga_exec_powershell(const char *domain, const char *ps_script,
     WfJson *ret = wf_qga_call(domain, req, &err);
     g_free(req);
     if (!ret) {
+        /* Ownership of err moves to the caller; freeing it here would leave a dangling
+         * pointer that corrupts the heap when the dialog/log path reads and frees it. */
         if (err_text) *err_text = err ? err : g_strdup("guest-exec failed");
-        g_free(err);
+        else g_free(err);
         return FALSE;
     }
     gint64 pid = wf_json_get_int(ret, "pid", -1);
@@ -148,7 +150,7 @@ gboolean wf_qga_exec_powershell(const char *domain, const char *ps_script,
         g_free(sreq);
         if (!st) {
             if (err_text) *err_text = serr ? serr : g_strdup("guest-exec-status failed");
-            g_free(serr);
+            else g_free(serr);
             return FALSE;
         }
         gboolean exited = wf_json_get_bool(st, "exited", FALSE);
