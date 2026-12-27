@@ -44,9 +44,11 @@ static void visible_frame_border(const WinState *st, int *bx, int *by) {
         *by = MAX(0, st->menu_h);
         return;
     }
-    /* Stable watcher geometry, not transient frame descriptors sampled during DWM resize. */
-    *bx = MAX(0, st->ev.cx) + 1;
-    *by = MAX(0, st->ev.cy) + 1;
+    /* Stable watcher geometry, not transient frame descriptors sampled during DWM resize.
+     * The visible frame is the DWM extended frame bounds; client-relative offsets cannot
+     * reconstruct it for maximized windows whose client extends outside the visible frame. */
+    *bx = MAX(0, wf_ev_frame_w(&st->ev) - st->ev.cw);
+    *by = MAX(0, wf_ev_frame_h(&st->ev) - st->ev.ch);
 }
 
 /* Clamp a guest client target to the Windows window's tracking constraints. The host
@@ -54,8 +56,10 @@ static void visible_frame_border(const WinState *st, int *bx, int *by) {
  * convert through the same nonclient offsets used by apply_window_constraints(). */
 static void clamp_guest_target(const WinState *st, int *w, int *h) {
     if (!st || !st->resizable) return;
-    int extra_w = st->app->windows_titlebar ? MAX(0, st->ev.cx) + 1 : 0;
-    int extra_h = st->app->windows_titlebar ? MAX(0, st->ev.cy) + 1 : MAX(0, st->ev.menu_h);
+    int extra_w = st->app->windows_titlebar
+        ? MAX(0, wf_ev_frame_w(&st->ev) - st->ev.cw) : 0;
+    int extra_h = st->app->windows_titlebar
+        ? MAX(0, wf_ev_frame_h(&st->ev) - st->ev.ch) : MAX(0, st->ev.menu_h);
     if (st->min_w > 0 && *w < st->min_w - extra_w) *w = MAX(1, st->min_w - extra_w);
     if (st->min_h > 0 && *h < st->min_h - extra_h) *h = MAX(1, st->min_h - extra_h);
     if (st->max_w > 0 && *w > st->max_w - extra_w) *w = MAX(1, st->max_w - extra_w);
@@ -64,6 +68,11 @@ static void clamp_guest_target(const WinState *st, int *w, int *h) {
 
 static gboolean compute_guest_client_target(const WinState *st, int *out_w, int *out_h) {
     int pw, ph, bx, by;
+    if (st->guest_maximized) return FALSE;
+    /* While leaving maximize/fullscreen the host surface changes before the guest's restored
+     * UPDATE arrives; the old event still carries maximized DWM insets. Wait for the restored
+     * event instead of sending a bogus full-screen SET_RECT to Windows. */
+    if (st->ev.flags & WF_EVTF_MAXIMIZED) return FALSE;
     pic_size(st, &pw, &ph);
     if (pw <= 0 || ph <= 0) return FALSE;
     visible_frame_border(st, &bx, &by);
@@ -407,12 +416,11 @@ void wf_update_content_fit(WinState *st) {
         pic_size(st, &pw, &ph);
         int gw = display_w(st), gh = display_h(st);
         if (pw > 0 && ph > 0 && gw > 0 && gh > 0) {
-            double host_ar = (double)pw / ph;
-            double guest_ar = (double)gw / gh;
-            /* Match maximized window to the host workarea closely enough to fill it
-             * completely (no black letterbox strip above the Windows titlebar). Only keep
-             * aspect ratio if the monitor and guest aspect differ substantially. */
-            if (ABS(host_ar - guest_ar) / guest_ar > 0.06) fit = GTK_CONTENT_FIT_CONTAIN;
+            /* Never deform forwarded content: FILL is only pixel-exact when the host
+             * allocation equals the guest frame. Any remaining mismatch (for example the
+             * Windows taskbar height before fullscreen suppression is applied) is contained
+             * with aspect-preserving letterboxing. */
+            if (ABS(pw - gw) > 2 || ABS(ph - gh) > 2) fit = GTK_CONTENT_FIT_CONTAIN;
         }
     }
     if (st->content_fit != fit) {
@@ -430,7 +438,12 @@ void wf_update_content_fit(WinState *st) {
  * double-click, etc.) to the host toplevel. The host flag is updated before calling
  * gtk_window_maximize/unmaximize so notify handlers do not echo the change back to the agent. */
 void wf_set_guest_maximized(WinState *st, gboolean maximized) {
+    gboolean was_fullscreen = st->window &&
+        gtk_window_is_fullscreen(GTK_WINDOW(st->window));
+    gboolean had_lease = st->taskbar_lease;
     st->guest_maximized = maximized;
+    if (maximized) st->guest_maximize_pending = FALSE;
+    if (!maximized) { st->host_fullscreen = FALSE; st->taskbar_lease = FALSE; }
     st->host_align_active = FALSE;
     st->host_align_attempts = 0;
     st->req_active = FALSE;
@@ -448,7 +461,14 @@ void wf_set_guest_maximized(WinState *st, gboolean maximized) {
     wf_update_content_fit(st);
     if (maximized) gtk_window_maximize(GTK_WINDOW(st->window));
     else {
-        gtk_window_unmaximize(GTK_WINDOW(st->window));
+        if (was_fullscreen || had_lease) {
+            /* The guest restored itself while the host was zoomed: release the taskbar
+             * lease explicitly so the Windows taskbar is never left auto-hidden. */
+            wf_app_command(st->app, WF_CMD_WINDOW_RESTORE, st->wid, 0, 0, 0, 0);
+            if (was_fullscreen) gtk_window_unfullscreen(GTK_WINDOW(st->window));
+        }
+        if (gtk_window_is_maximized(GTK_WINDOW(st->window)))
+            gtk_window_unmaximize(GTK_WINDOW(st->window));
         remove_source(&st->restore_timeout);
         st->restore_timeout = g_timeout_add(250, after_unmaximize_cb, st);
     }
@@ -459,6 +479,31 @@ void wf_set_guest_maximized(WinState *st, gboolean maximized) {
  * the desktop top bar). Ask the agent to SW_RESTORE the guest and immediately resize the
  * guest to the host's chosen size (including half/quarter-screen snap targets), rather than
  * fitting the host back to the guest's old restore rectangle. */
+static gboolean host_restore_sync_cb(gpointer data) {
+    WinState *st = data;
+    st->restore_timeout = 0;
+    if (st->guest_maximized || st->host_dragging || !st->initial_fit_done) return G_SOURCE_REMOVE;
+    if (!gtk_widget_get_mapped(GTK_WIDGET(st->window))) return G_SOURCE_REMOVE;
+    gboolean host_zoomed = gtk_window_is_fullscreen(GTK_WINDOW(st->window)) ||
+                           gtk_window_is_maximized(GTK_WINDOW(st->window));
+    if ((host_zoomed || (st->ev.flags & WF_EVTF_MAXIMIZED)) && st->restore_wait_attempts < 20) {
+        st->restore_wait_attempts++;
+        st->restore_timeout = g_timeout_add(100, host_restore_sync_cb, st);
+        return G_SOURCE_REMOVE;
+    }
+    st->restore_wait_attempts = 0;
+    st->host_align_active = TRUE;
+    st->host_align_attempts = 0;
+    if (!align_guest_to_host(st)) {
+        /* An in-flight resize/alignment owns the slot; retry shortly if it was not ours. */
+        if (!st->guest_maximized && st->restore_wait_attempts < 20) {
+            st->restore_wait_attempts++;
+            st->restore_timeout = g_timeout_add(100, host_restore_sync_cb, st);
+        }
+    }
+    return G_SOURCE_REMOVE;
+}
+
 /* Handle a compositor-initiated unmaximize/unfullscreen (for example dragging a maximized
  * titlebar down or leaving fullscreen from the desktop shell). The guest is restored via an
  * explicit agent command, then resized to the host's new normal/snapped target without moving
@@ -466,6 +511,8 @@ void wf_set_guest_maximized(WinState *st, gboolean maximized) {
 void wf_handle_host_unmaximized(WinState *st) {
     if (!st || !st->guest_maximized) return;
     st->guest_maximized = FALSE;
+    st->host_fullscreen = FALSE;
+    st->taskbar_lease = FALSE;
     st->guest_maximize_pending = FALSE;
     st->host_align_active = FALSE;
     st->host_align_attempts = 0;
@@ -488,10 +535,10 @@ void wf_handle_host_unmaximized(WinState *st) {
     wf_client_log("host unmaximized %#llx while guest maximized -> restoring guest window",
                   (unsigned long long)st->wid);
     wf_app_command(st->app, WF_CMD_WINDOW_RESTORE, st->wid, 0, 0, 0, 0);
-    if (st->initial_fit_done) {
-        wf_schedule_live_resize(st, 1);
-        wf_schedule_final_resize(st, 60);
-    }
+    /* Wait for the guest's restored UPDATE (and the host surface's restored Configure) so
+     * pixel alignment uses the normal-window DWM insets, never the stale maximized ones. */
+    if (st->initial_fit_done)
+        st->restore_timeout = g_timeout_add(120, host_restore_sync_cb, st);
 }
 
 /* Host maximized/fullscreen by the compositor (e.g. dragging the Windows titlebar to the
@@ -500,10 +547,13 @@ void wf_handle_host_unmaximized(WinState *st) {
 /* Handle a compositor-initiated maximize/fullscreen while the guest window is normal: ask the
  * agent to ShowWindow(SW_MAXIMIZE) so the Windows titlebar state and workarea match the host,
  * and suppress aspect-fit stretching until the real maximized guest frame arrives. */
-void wf_handle_host_maximized(WinState *st) {
+void wf_handle_host_maximized(WinState *st, gboolean fullscreen) {
     if (!st || st->guest_maximized || !st->resizable) return;
     st->guest_maximized = TRUE;
+    st->host_fullscreen = fullscreen;
+    st->taskbar_lease = TRUE;
     st->guest_maximize_pending = TRUE;
+    st->guest_maximize_pending_until_us = now_us() + 1200 * 1000;
     st->host_align_active = FALSE;
     st->host_align_attempts = 0;
     st->req_active = FALSE;
@@ -522,8 +572,55 @@ void wf_handle_host_maximized(WinState *st) {
     st->last_host_interaction_us = now;
     st->ignore_autofit_until_us = now + 800 * 1000;
     st->ignore_configure_until_us = 0;
-    wf_client_log("host maximized %#llx -> maximizing guest window", (unsigned long long)st->wid);
-    wf_app_command(st->app, WF_CMD_WINDOW_MAXIMIZE, st->wid, 0, 0, 0, 0);
+    wf_client_log("host %s %#llx -> maximizing guest window (taskbar auto-hide)",
+                  fullscreen ? "fullscreen" : "maximized", (unsigned long long)st->wid);
+    wf_app_command_flags(st->app, WF_CMD_WINDOW_MAXIMIZE, WF_CMDF_ZOOM_TASKBAR, st->wid,
+                         (int32_t)st->app->session_id, 0, 0, 0);
+}
+
+/* Reconcile host maximize/fullscreen state, including transitions between fullscreen and
+ * ordinary maximize while the guest is already maximized. Any host zoom state asks the
+ * agent to temporarily auto-hide the Windows taskbar so the guest work area becomes the
+ * full monitor and zoomed frames match the host 1:1 instead of stretching vertically. */
+void wf_handle_host_window_state(WinState *st, gboolean host_maximized, gboolean host_fullscreen) {
+    if (!st) return;
+    gboolean host_zoomed = host_maximized || host_fullscreen;
+    if (!st->guest_maximized) {
+        if (host_zoomed) wf_handle_host_maximized(st, host_fullscreen);
+        return;
+    }
+    if (!host_zoomed) {
+        wf_handle_host_unmaximized(st);
+        return;
+    }
+    st->host_fullscreen = host_fullscreen;
+    if (!st->taskbar_lease) {
+        /* The guest maximized itself first (Windows titlebar maximize button/double-click)
+         * and the host toplevel is now zoomed: acquire the taskbar auto-hide lease and ask
+         * Windows to re-maximize to the full monitor so the frame is not letterboxed. */
+        st->taskbar_lease = TRUE;
+        st->host_align_active = FALSE;
+        st->host_align_attempts = 0;
+        st->guest_maximize_pending = TRUE;
+        st->guest_maximize_pending_until_us = now_us() + 1200 * 1000;
+        remove_source(&st->fit_timeout);
+        remove_source(&st->stall_timeout);
+        remove_source(&st->ack_timeout);
+        remove_source(&st->send_timeout);
+        remove_source(&st->live_timeout);
+        remove_source(&st->settle_timeout);
+        remove_source(&st->restore_timeout);
+        if (st->picture) wf_view_set_fit(st->picture, GTK_CONTENT_FIT_FILL);
+        gint64 now = now_us();
+        st->last_host_interaction_us = now;
+        st->ignore_autofit_until_us = now + 800 * 1000;
+        st->ignore_configure_until_us = 0;
+        wf_client_log("host %s %#llx -> acquiring guest taskbar lease (auto-hide)",
+                      host_fullscreen ? "fullscreen" : "maximized", (unsigned long long)st->wid);
+        wf_app_command_flags(st->app, WF_CMD_WINDOW_MAXIMIZE, WF_CMDF_ZOOM_TASKBAR, st->wid,
+                             (int32_t)st->app->session_id, 0, 0, 0);
+        wf_update_content_fit(st);
+    }
 }
 
 void wf_fit_linux_window_to_guest(WinState *st) {

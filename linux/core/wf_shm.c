@@ -311,19 +311,24 @@ void wf_ctl_set_u32(WfGuestMem *gm, uint32_t off, uint32_t val) {
     if (addr + 4 <= gm->size) memcpy(gm->mm + addr, &val, 4);
 }
 
-gboolean wf_push_cmd(WfGuestMem *gm, uint32_t type, uint64_t window_id,
-                     int32_t a, int32_t b, int32_t c, int32_t d) {
+gboolean wf_push_cmd_flags(WfGuestMem *gm, uint32_t type, uint32_t flags,
+                           uint64_t window_id, int32_t a, int32_t b, int32_t c, int32_t d) {
     uint64_t head = wf_ctl_u64(gm, WF_CTL_CMD_HEAD);
     uint64_t tail = wf_ctl_u64(gm, WF_CTL_CMD_TAIL);
     if (head - tail >= WF_CMD_CAP) return FALSE;
     WfCommand cmd;
     memset(&cmd, 0, sizeof(cmd));
-    cmd.type = type; cmd.window_id = window_id;
+    cmd.type = type; cmd.flags = flags; cmd.window_id = window_id;
     cmd.a = a; cmd.b = b; cmd.c = c; cmd.d = d;
     if (!wf_guest_mem_write(gm, WF_CMD_OFF + (head % WF_CMD_CAP) * WF_CMD_SIZE, &cmd, sizeof(cmd)))
         return FALSE;
     wf_ctl_set_u64(gm, WF_CTL_CMD_HEAD, head + 1);
     return TRUE;
+}
+
+gboolean wf_push_cmd(WfGuestMem *gm, uint32_t type, uint64_t window_id,
+                     int32_t a, int32_t b, int32_t c, int32_t d) {
+    return wf_push_cmd_flags(gm, type, 0, window_id, a, b, c, d);
 }
 
 WfInputEvent wf_input_make(uint32_t type, uint32_t flags, uint64_t window_id,

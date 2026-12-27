@@ -52,7 +52,13 @@ this repository contains the current implementation only.
     feedback loops. Lagging guest frames are never stretched: during resize, stale pixels are
     drawn 1:1 at the top-left and unfilled areas remain blank until a matching frame arrives.
   - Maximize/restore and maximize/fullscreen transitions stay synchronized in both directions
-    with Windows, including host-initiated unmaximize and snapped/tiled edge sizes.
+    with Windows, including host-initiated unmaximize and snapped/tiled edge sizes. While a
+    forwarded window is maximized or fullscreen, the agent temporarily enables Windows taskbar
+    auto-hide so the guest work area becomes the full monitor (1920x1080 instead of 1920x1040);
+    the original taskbar state is restored on restore/close, client exit/disconnect, or agent
+    termination/restart, and frames are never non-uniformly stretched.
+  - The visible DWM window frame is cropped canonically and forced opaque, so the 1 px window
+    border stays visible on normal windows and is not blended away by WGC alpha artifacts.
   - Window resize constraints are respected: fixed dialogs cannot be resized, and Windows
     minimum/maximum tracking sizes from `WM_GETMINMAXINFO` are enforced on the Linux host.
   - Popup menus (`#32768`), ComboBox drop-downs (`ComboLBox`), and MFC owned popups are

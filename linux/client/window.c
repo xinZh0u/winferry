@@ -77,8 +77,8 @@ static void apply_window_constraints(WinState *st) {
     int max_ch = (st->ev.max_h > non_h) ? st->ev.max_h - non_h : 0;
     int min_dw = 0, min_dh = 0, max_dw = 0, max_dh = 0;
     if (st->app->windows_titlebar) {
-        int extra_w = MAX(0, st->ev.cx) + 1;
-        int extra_h = MAX(0, st->ev.cy) + 1;
+        int extra_w = MAX(0, wf_ev_frame_w(&st->ev) - st->ev.cw);
+        int extra_h = MAX(0, wf_ev_frame_h(&st->ev) - st->ev.ch);
         if (min_cw > 0) min_dw = min_cw + extra_w;
         if (min_ch > 0) min_dh = min_ch + extra_h;
         if (max_cw > 0) max_dw = max_cw + extra_w;
@@ -482,11 +482,7 @@ static void on_host_state_notify(GObject *obj, GParamSpec *pspec, gpointer data)
     if (!gtk_widget_get_mapped(GTK_WIDGET(st->window))) return;
     gboolean host_max = gtk_window_is_maximized(win);
     gboolean host_fs = gtk_window_is_fullscreen(win);
-    if (!st->guest_maximized) {
-        if (host_max || host_fs) wf_handle_host_maximized(st);
-    } else if (!host_max && !host_fs) {
-        wf_handle_host_unmaximized(st);
-    }
+    wf_handle_host_window_state(st, host_max, host_fs);
 }
 
 static void on_surface_size_notify(GObject *obj, GParamSpec *pspec, gpointer data) {
@@ -576,6 +572,8 @@ static gboolean on_map_cb(GtkWidget *widget, gpointer data) {
     if (st->guest_maximized) {
         wf_view_set_fit(st->picture, GTK_CONTENT_FIT_FILL);
         gtk_window_maximize(GTK_WINDOW(st->window));
+        wf_handle_host_window_state(st, TRUE,
+            gtk_window_is_fullscreen(GTK_WINDOW(st->window)));
         wf_update_content_fit(st);
     }
     return FALSE;
@@ -671,8 +669,8 @@ void wf_ensure_window(App *app, const WfEvent *ev, gboolean retry) {
     st->frame_cx = ev->cx; st->frame_cy = ev->cy;
     st->frame_client_x = ev->cx; st->frame_client_y = ev->cy;
     st->frame_client_w = ev->cw; st->frame_client_h = ev->ch;
-    st->content_w = ev->cw + MAX(0, ev->cx) + 1;
-    st->content_h = ev->ch + MAX(0, ev->cy) + 1;
+    st->content_w = wf_ev_frame_w(ev);
+    st->content_h = wf_ev_frame_h(ev);
     st->menu_h = MAX(0, ev->menu_h);
     st->resizable = (ev->flags & WF_EVTF_RESIZABLE) != 0;
     st->guest_maximized = (ev->flags & WF_EVTF_MAXIMIZED) != 0;
@@ -692,8 +690,8 @@ void wf_ensure_window(App *app, const WfEvent *ev, gboolean retry) {
     }
     if (app->windows_titlebar) {
         gtk_window_set_decorated(GTK_WINDOW(w), FALSE);
-        int est_w = ev->cw + MAX(0, ev->cx) + 1;
-        int est_h = ev->ch + MAX(0, ev->cy) + 1;
+        int est_w = wf_ev_frame_w(ev);
+        int est_h = wf_ev_frame_h(ev);
         gtk_window_set_default_size(GTK_WINDOW(w), MAX(est_w, 200), MAX(est_h, 120));
     } else {
         gtk_window_set_default_size(GTK_WINDOW(w), MAX(ev->cw, 200),
@@ -822,13 +820,18 @@ void wf_handle_window_update(App *app, const WfEvent *ev) {
     }
     gboolean maximized = (ev->flags & WF_EVTF_MAXIMIZED) != 0;
     if (maximized) st->guest_maximize_pending = FALSE;
-    if (maximized != st->guest_maximized) wf_set_guest_maximized(st, maximized);
+    if (maximized != st->guest_maximized) {
+        gboolean transient_restore = !maximized && st->guest_maximized &&
+            st->guest_maximize_pending &&
+            g_get_monotonic_time() < st->guest_maximize_pending_until_us;
+        if (!transient_restore) wf_set_guest_maximized(st, maximized);
+    }
     if (app->windows_titlebar) {
         st->frame_cx = ev->cx; st->frame_cy = ev->cy;
         st->frame_client_x = ev->cx; st->frame_client_y = ev->cy;
         st->frame_client_w = st->cw; st->frame_client_h = st->ch;
-        st->content_w = st->cw + MAX(0, ev->cx) + 1;
-        st->content_h = st->ch + MAX(0, ev->cy) + 1;
+        st->content_w = wf_ev_frame_w(ev);
+        st->content_h = wf_ev_frame_h(ev);
     }
     apply_window_constraints(st);
     char *title = wf_safe_str(ev->title, sizeof(ev->title));

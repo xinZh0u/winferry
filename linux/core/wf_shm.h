@@ -51,6 +51,8 @@ void wf_ctl_set_u32(WfGuestMem *gm, uint32_t off, uint32_t val);
 /* Ring operations. */
 gboolean wf_push_cmd(WfGuestMem *gm, uint32_t type, uint64_t window_id,
                      int32_t a, int32_t b, int32_t c, int32_t d);
+gboolean wf_push_cmd_flags(WfGuestMem *gm, uint32_t type, uint32_t flags,
+                           uint64_t window_id, int32_t a, int32_t b, int32_t c, int32_t d);
 gboolean wf_push_input(WfGuestMem *gm, const WfInputEvent *ev);
 
 /* Convenience input event builders (field layout mirrors protocol.py pack_input). */

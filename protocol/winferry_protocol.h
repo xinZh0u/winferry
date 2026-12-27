@@ -27,7 +27,7 @@ extern "C" {
 
 #define WF_PROTO_MAGIC_CTL   "WFCTL001"
 #define WF_PROTO_MAGIC_BUF   "WFBUF001"
-#define WF_PROTO_VERSION     1u
+#define WF_PROTO_VERSION     2u
 #define WF_PAGE_SIZE         4096u
 #define WF_AWE_SIZE_MB       64u
 #define WF_AWE_SIZE_BYTES    (WF_AWE_SIZE_MB * 1024u * 1024u)
@@ -37,8 +37,8 @@ extern "C" {
 #define WF_CTL_OFF           0u
 #define WF_EVT_OFF           4096u
 #define WF_EVT_CAP           256u
-#define WF_EVT_SIZE          320u
-#define WF_CMD_OFF           90112u   /* 4096 + 256*320 rounded up to page */
+#define WF_EVT_SIZE          352u
+#define WF_CMD_OFF           94208u   /* 4096 + 256*352 */
 #define WF_CMD_CAP           256u
 #define WF_CMD_SIZE          64u
 #define WF_INPUT_OFF         110592u  /* 27 * 4096 */
@@ -95,6 +95,11 @@ extern "C" {
 #define WF_CMD_HELLO          7u
 #define WF_CMD_WINDOW_RESTORE 8u  /* restore guest window from maximized/minimized */
 #define WF_CMD_WINDOW_MAXIMIZE 9u /* maximize guest window to match host maximized/fullscreen */
+#define WF_CMD_CLIENT_HEARTBEAT 10u /* periodic client liveness for fullscreen/taskbar cleanup */
+#define WF_CMD_CLIENT_SHUTDOWN 11u  /* graceful client exit: release taskbar leases owned by a=session token */
+
+/* WfCommand.flags for window commands */
+#define WF_CMDF_ZOOM_TASKBAR  0x1u /* host window is maximized/fullscreen: temporarily auto-hide Windows taskbar */
 
 /* Input event types (host -> agent) */
 #define WF_INPUT_KEY          1u
@@ -166,6 +171,12 @@ typedef struct WfEvent {
      * Valid for resizable windows; fixed windows have WF_EVTF_RESIZABLE cleared. */
     uint16_t min_w, min_h;
     uint16_t max_w, max_h;
+    /* DWM extended frame bounds (the visible window frame, including its 1 px border)
+     * and the primary work area sampled at the same time. Explicit frame dimensions are
+     * required because maximized Win10 windows extend their client area outside the
+     * visible frame (negative cy), so cw/cx alone cannot reconstruct the visible size. */
+    int32_t  fx, fy, fw, fh;
+    int32_t  work_x, work_y, work_w, work_h;
 } WfEvent;
 
 typedef struct WfCommand {

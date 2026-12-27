@@ -194,12 +194,13 @@ ls -l /run/winferry/shm-helper.sock
 
 ### 6.3 Windows 代理编译与部署
 
-代理源码在 `agent-win/src/winferry_agent.cpp`，构建环境为 guest 内 MinGW（路径示例 `D:\Program\mingw64\bin\x86_64-w64-mingw32-g++.exe`），使用协议头 `D:\winferry\include\winferry_protocol.h`（需要与仓库 `protocol/winferry_protocol.h` 同步）：
+代理源码在 `agent-win/src/winferry_agent.cpp`，构建环境为 guest 内 MinGW（路径示例 `D:\Program\mingw64\bin\x86_64-w64-mingw32-g++.exe`），使用仓库源码 `D:\Project\winferry\agent-win\src\winferry_agent.cpp` 和协议头 `D:\Project\winferry\protocol\winferry_protocol.h`（或同步到 `D:\winferry\include\winferry_protocol.h`）：
 
 ```powershell
 & 'D:\Program\mingw64\bin\x86_64-w64-mingw32-g++.exe' -std=c++20 -O2 -DUNICODE -D_UNICODE `
   -DINITGUID -D_WIN32_WINNT=0x0A00 -static -static-libgcc -static-libstdc++ `
-  -I D:\winferry\spike\fixinc -I D:\winferry\include D:\winferry\src\winferry_agent.cpp `
+  -I D:\winferry\spike\fixinc -I D:\Project\winferry\protocol `
+  D:\Project\winferry\agent-win\src\winferry_agent.cpp `
   -o C:\Windows\Temp\winferry-agent-new.exe `
   -ld3d11 -ldxgi -lruntimeobject -lole32 -loleaut32 -luuid -luser32 -lgdi32 -lpsapi -ldwmapi -lshell32 -lversion
 ```
@@ -214,7 +215,8 @@ Start-ScheduledTask -TaskName WinFerryAgent
 ```
 
 - 计划任务 `WinFerryAgent` 以交互式管理员 `admin` 运行（Session 1），不是 Session 0；否则 WGC 看不到交互桌面窗口。
-- 代理日志：`D:\winferry\logs\agent.log`；PFN 文件：`C:\Windows\Temp\winferry-shm.txt`。
+- 代理日志：`D:\winferry\logs\agent.log`；PFN 文件：`C:\Windows\Temp\winferry-shm.txt`；任务栏临时状态文件：`C:\Windows\Temp\winferry-taskbar-state.txt`。
+- 代理启动时会额外拉起同名 `--taskbar-watchdog` 子进程；正常退出/重启时脚本按进程名停止两者，若强杀父进程，watchdog 会立即恢复任务栏；任务栏原状态丢失前代理不会开启 auto-hide。
 - 编译约 30 秒，QGA 轮询要留足时间（不要用很短的超时）。
 - 重启代理后，旧的共享内存映射会失效，正在运行的 `winferry-client` 需要重启（控制中心菜单“重启转发客户端”或重新启动软件）。
 - 仓库 `scripts/restart-guest-agent.sh` 可在宿主直接通过 QGA 重启代理，客户端 `connect_agent()` 首次失败也会尝试调用它。

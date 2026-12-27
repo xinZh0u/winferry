@@ -156,7 +156,7 @@ typedef struct WfJson {
 Windows AWE 缓冲区是 16384 个 4 KiB 物理页。代理把每页的物理页号（PFN）写成文本：
 
 ```text
-magic=WFBUF001 version=1 buffer_id=1 pages=16384 ...
+magic=WFBUF001 version=2 buffer_id=1 pages=16384 ...
 0 0x1a
 1 0x2b
 ...
@@ -522,7 +522,7 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
    - 读文件按行 `g_strstrip`、跳过空行/`#`、转小写、去重；
    - 与 `app->match_terms` 比较；变化时更新数组、打印 `match terms: [...]`、若已激活则发 `WF_CMD_HELLO`。
 2. **剪贴板轮询**（每 80ms）：`wf_poll_clipboard(app)`。
-3. **事件环**：读 `evt_head/evt_tail`，一次最多处理 32 条；每条按 `WF_EVT_OFF + (tail % 256) * 320` 读出完整 `WfEvent`（协议结构体本身就是 C 布局，直接 `wf_guest_mem_read`）；先推进 `evt_tail` 再 `handle_event()`。
+3. **事件环**：读 `evt_head/evt_tail`，一次最多处理 32 条；每条按 `WF_EVT_OFF + (tail % 256) * 352` 读出完整 `WfEvent`（协议结构体本身就是 C 布局，直接 `wf_guest_mem_read`）；先推进 `evt_tail` 再 `handle_event()`。
 4. **帧环**：
    - 读 `frame_head/frame_tail`，一次最多读 256 个 `WfFrameDesc`；
    - 计算每个窗口最后一次出现的索引（`is_latest[]`），旧帧只释放不拷贝；
@@ -548,7 +548,7 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
 1. 如果是 popup 帧，转给 `wf_on_popup_frame`。
 2. 查找 `WinState`；读取纹理 `w=d->width, h=d->height`，无效则忽略。
 3. 计算裁剪区域并先做边界校验（越界说明这是实时缩放中旧尺寸纹理/新描述符的短暂错配，直接跳过等下一帧）：
-   - `--windows-titlebar`：裁剪 `(vis_x, vis_y, content_w, content_h)`，即纹理中不透明可见内容（由 agent 扫描 alpha 包围盒得到，自动适配普通/最大化窗口不同的 DWM 内缩，因此最大化顶部不会再带黑边）；
+   - `--windows-titlebar`：直接使用 agent 按 DWM `DWMWA_EXTENDED_FRAME_BOUNDS` 规范裁剪后的完整可见帧（含 Windows 标题栏和 1px 窗口边框），不再依赖 alpha 包围盒；
    - 默认（Linux 原生标题栏）：裁剪 `(def_x, def_y, def_w, def_h)`，即保留 Windows 菜单栏和客户区、去掉 Windows 标题栏（不会残留 Windows 标题栏，同时菜单栏文字/按钮仍在 Linux 标题栏下方）。
 4. 更新 `frame_w/h`；记录最新帧对应的显示区域 `frame_disp_x/y/w/h = tex_x + crop_x, tex_y + crop_y, out_w, out_h` 和客户区屏幕原点 `frame_client_ox/oy = tex_x + cx, tex_y + cy`，供弹出菜单和 IME 使用。
 5. 逐行 `memcpy` 拼出连续的 `out_w*out_h*4` BGRA 字节数组，`g_bytes_new_take()` 接管内存，`gdk_memory_texture_new(..., GDK_MEMORY_B8G8R8A8, bytes, out_w*4)` 创建纹理；`g_clear_object(&st->texture)` 释放旧纹理，保存新纹理并 `gtk_picture_set_paintable()`。
@@ -674,7 +674,7 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
 
 #### 关键辅助
 
-- `visible_frame_border(st,&bx,&by)`：`--windows-titlebar` 返回 `max(0,ev.cx)+1, max(0,ev.cy)+1`，来自稳定的 watcher 事件，避开 D3D 缩放瞬时帧描述符造成的边框抖动；默认模式返回 `bx=0, by=menu_h`，所以宿主 Picture 高度 - 菜单栏高度 = 目标客户区高度。
+- `visible_frame_border(st,&bx,&by)`：`--windows-titlebar` 返回 `max(0,ev.fw-ev.cw), max(0,ev.fh-ev.ch)`（`fw/fh` 是事件下发的 DWM 可见帧尺寸），来自稳定的 watcher 事件，避开 D3D 缩放瞬时帧描述符造成的边框抖动；默认模式返回 `bx=0, by=menu_h`，所以宿主 Picture 高度 - 菜单栏高度 = 目标客户区高度。最大化窗口客户区超出可见帧时不能再用 `cx/cy/cw/ch` 推导。
 - `compute_guest_client_target(st,&w,&h)`：取当前 Picture 分配尺寸 `pw,ph`，减去可见边框得到 guest 客户区目标。Picture 尺寸在每次 configure 后已由 GTK 更新，比 `get_default_size()` 在 Wayland/X11 上更可靠。
 - `send_pending_if_possible(st)`：
   - 必须有 `pending_active` 且 `req_active==FALSE`；
@@ -710,8 +710,8 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
 - 最后 `maybe_auto_fit()`：只有距离上一次宿主 resize 请求和宿主交互都超过 4 秒、不在忽略期、非拖动/最大化/对齐/定时器状态，且 Picture 与显示尺寸差超过 96px 时，才调用 `wf_fit_linux_window_to_guest()` 跟随 guest 自主改尺寸，并设置 2 秒抑制期。宿主拖动/对齐期间 Windows 的尾部尺寸事件可能晚到，绝不能立刻把宿主窗口改回中间尺寸。
 - 发送节流与确认：`send_pending_if_possible()` 以约 12ms 最小间隔发送；仍然只保留单在途请求，代理处理完 `SetWindowPos` 会立即推 `WINDOW_UPDATE` 确认，实测连续拖动几何更新约 25–30Hz；在途请求 260ms 无确认会清槽并发送最新 pending；若目标与当前 guest 尺寸只差 ≤2px，额外用 30ms 的 `ack_check_cb` 主动确认（避免 Windows 吸收 1px 调整导致永远收不到几何变化）。
 - 代理侧 `case WF_CMD_WINDOW_SET_RECT`：`SetWindowPos` 成功后立刻 `get_window_info(hwnd, wi)` 更新 `g_wins` 并推一条 `WF_EVT_WINDOW_UPDATE`，确认延迟从 watcher 的百毫秒级降到几毫秒，真实 Wayland 拖动不再每 500ms 才发一次请求。
-- 宿主侧退出最大化/全屏：`wf_handle_host_unmaximized()` 清掉本地 `guest_maximized` 和未完成的重排定时器、把 Picture 切回 `FILL`、发 `WF_CMD_WINDOW_RESTORE`，并立即按宿主当前 Picture 尺寸发起实时重排，让 guest 恢复到与宿主一致的普通尺寸（包括拖到半屏/角落的分屏尺寸）；只靠合成器改窗口而不同步 guest 时 Windows 窗口仍最大化，`wf_update_content_fit()` 会按宽高比用 `CONTAIN` 产生大黑边。
-- 宿主侧最大化/全屏同步：`wf_handle_host_maximized()` 把本地状态置为最大化并设置 `guest_maximize_pending`（在 guest 真正最大化前先保持 `FILL` 避免用旧尺寸计算出 `CONTAIN`），发 `WF_CMD_WINDOW_MAXIMIZE`；guest 的 `MAXIMIZED` 事件到达后清掉 pending，再按实际的宿主/guest 宽高比决定 `FILL`/`CONTAIN`。
+- 宿主侧退出最大化/全屏：`wf_handle_host_unmaximized()` 清掉本地 `guest_maximized`/任务栏租约和未完成的重排定时器、把 Picture 切回 `FILL`、发 `WF_CMD_WINDOW_RESTORE`，并等 guest 恢复 UPDATE 和宿主 Configure 完成后再由 `host_restore_sync_cb()`/`align_guest_to_host()` 按普通窗口 DWM 内边距对齐尺寸，避免用残留最大化 insets 发错误的全屏 `SET_RECT`。
+- 宿主侧最大化/全屏同步：`wf_handle_host_maximized()` 把本地状态置为最大化并设置 `guest_maximize_pending`（在 guest 真正最大化前先保持 `FILL` 避免用旧尺寸计算出 `CONTAIN`），发带 `WF_CMDF_ZOOM_TASKBAR` 的 `WF_CMD_WINDOW_MAXIMIZE`，让代理临时开启任务栏自动隐藏；代理在 `g_wins_cs` 与过渡代数 `g_transition_gen` 保护下完成 taskbar/`SW_MAXIMIZE` 并推送最终事件，watcher 丢弃过渡中的中间快照；guest 的 `MAXIMIZED` 事件到达后清掉 pending，再按实际像素尺寸决定 `FILL`/`CONTAIN`。
 - 最大化后画面重新适配：`wf_on_window_configure()` 在 `guest_maximized` 时立即调用 `wf_update_content_fit()` 并安排 1ms 的 `fit_recheck_cb`，确保宿主动画分配完成后用新的 Picture 尺寸重算 fit（静态窗口不再依赖新帧到达；之前残留的 `CONTAIN` 会让最大化窗口顶部出现细黑边）。
 
 #### 初始映射适配 `window_size_sync_cb`
@@ -729,7 +729,7 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
 `wf_set_guest_maximized(st, maximized)`：
 
 - 更新状态、清对齐和在途/pending、清 stall/settle；
-- 最大化时先设 `FILL`，随后 `wf_update_content_fit()` 根据实际 Picture 与 guest 可见尺寸比例决定：宽高比差 ≤6% 用 `FILL` 让画面完全铺满（避免标题栏上方出现黑边），差得很多才用 `CONTAIN` 防止严重变形；恢复时恢复 `FILL`；
+- 最大化时先设 `FILL`，随后 `wf_update_content_fit()` 仅在宿主 Picture 分配与 guest 可见帧尺寸（事件 `fw/fh`）逐像素一致（误差 ≤2px）时用 `FILL`，否则用 `CONTAIN` 保持比例、绝不非等比纵向拉伸；宿主最大化/全屏会先通过任务栏租约让 guest 工作区变成整屏，因此正常路径下二者精确相等；恢复时恢复 `FILL`；
 - 设置 0.8 秒 `ignore_*` 抑制；
 - 调 `gtk_window_maximize` / `gtk_window_unmaximize`；恢复后 250ms 的 `after_unmaximize_cb` 在不拖动且 fit 完成后调用一次 `wf_fit_linux_window_to_guest()`。
 
@@ -833,11 +833,11 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
    - 最大化/全屏窗口（`IsZoomed`）改用**单窗口** `PrintWindow(..., PW_RENDERFULLCONTENT)` 路径（`capture_gdi_fallback(..., zoom_only=true)`，不直接抓屏，不会把上面的弹窗/对话框重复录进父窗口画面）；Win10 的 WGC 对最大化窗口纹理底部会少约 7 行（状态栏文字下半截被裁掉），而 PrintWindow 的 WR 大小 DIB 里可见内容完整位于 `(fb-wr)` 偏移、尺寸 `fb`（1920x1040），可拿到完整像素；还原普通窗口后再切回 WGC；菜单 `#32768` 的 GDI 回退也使用单窗口 PrintWindow；
    - 创建 D3D11 device、`GraphicsCaptureItem`（`IGraphicsCaptureItemInterop::CreateForWindow`）和 `Direct3D11CaptureFramePool`（B8G8R8A8UIntNormalized）；
    - 循环：
-     - FramePool 创建为固定的监视器尺寸（虚拟屏幕 +64px 余量，如 `1984x1144`），普通窗口 resize/最大化不再每次 `pool->Recreate`；只有窗口 item 尺寸超过固定池时才扩大并 Recreate。帧仍按 `frame->get_ContentSize()` / alpha 内容区域处理；
+     - FramePool 创建为固定的监视器尺寸（虚拟屏幕 +64px 余量，如 `1984x1144`），普通窗口 resize 不再每次 `pool->Recreate`；只有窗口 item 尺寸超过固定池时才扩大并 Recreate。帧按 DWM 可见帧矩形 `fb` 规范裁剪（`(0,0)` 起 `fw×fh`）；
      - `TryGetNextFrame`，取回 D3D11 texture，创建 staging texture 并 `CopyResource`/`Map`；
      - 与 `prev` 做整帧 `memcmp`（跳过未变化帧；`task->force` 时强制发送）；
      - 变化时拷贝到 `cur`，读当前 `GetWindowRect`、`DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)`、`GetClientRect`、`ClientToScreen` 计算可见窗口尺寸、客户区偏移和纹理原点；
-     - `frame_push(...)` 现在只把 alpha 不透明包围盒范围内的像素逐行写入共享数据环（`width/height/content_w/h` 即裁剪后的尺寸，`vis_x=vis_y=0`），默认模式的 `def_x=cx`、`def_y=cy-menu_h` 相对裁剪后的纹理计算；这样固定大池下的小窗口/拖动过程也只传输真实窗口像素，客户端标题栏模式可直接 zero-copy 把 ring payload 交给 `GdkMemoryTexture`，不再逐行复制（如果环满设置 `force` 下帧再试并记 dropped）。
+     - `frame_push(...)` 从指定可见帧矩形裁剪并把 alpha 强制为 255，再逐行写入共享数据环（`width/height/content_w/h` 即裁剪后的尺寸，`vis_x=vis_y=0`），默认模式的 `def_x=cx`、`def_y=cy-menu_h` 相对裁剪后的纹理计算；强制不透明可避免 WGC 外圈 1px 边框因 alpha=0 被裁掉或与宿主背景混合而消失。客户端标题栏模式可直接 zero-copy 把 ring payload 交给 `GdkMemoryTexture`（环满则 `force` 重试并记 dropped）。
    - 每 5 秒打印 `capture stats ... seen_fps/changed_fps/sent_fps/dropped`。
 7. **主线程命令循环**：
    - 启动 AWE 缓冲区、初始化 `g_ctl` 字段、写 PFN 表（临时文件 + `MoveFileEx` 原子替换）、启动三个线程；
@@ -846,13 +846,14 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
      - `WF_CMD_WINDOW_CLOSE` → `PostMessageW(WM_CLOSE)`；
      - `WF_CMD_WINDOW_MINIMIZE` → `ShowWindow(SW_MINIMIZE)`；
      - `WF_CMD_WINDOW_FOCUS` → `force_foreground`；
-     - `WF_CMD_WINDOW_RESTORE` → 若窗口最小化或最大化则 `ShowWindow(SW_RESTORE)`，并立刻 `get_window_info` + 推 `WINDOW_UPDATE` 清掉 `MAXIMIZED` 标志；
-     - `WF_CMD_WINDOW_MAXIMIZE` → 窗口最小化则先恢复，再 `ShowWindow(SW_MAXIMIZE)`，立刻推 `WINDOW_UPDATE`；
+     - `WF_CMD_WINDOW_RESTORE` → 在 `g_wins_cs` + `g_transition_gen` 保护下若窗口最小化或最大化则 `ShowWindow(SW_RESTORE)`，释放任务栏租约（恢复原 auto-hide 状态），立刻 `get_window_info` + 推 `WINDOW_UPDATE`；
+     - `WF_CMD_WINDOW_MAXIMIZE` → 若 `flags & WF_CMDF_ZOOM_TASKBAR` 则先获取任务栏租约（持久化原状态、临时开启 auto-hide、等工作区变为整屏），窗口已最大化时先 `SW_RESTORE` 再 `SW_MAXIMIZE` 以应用新工作区，随后立刻推 `WINDOW_UPDATE`；
+     - `WF_CMD_CLIENT_HEARTBEAT`/`WF_CMD_CLIENT_SHUTDOWN` 按 session token 维护/释放租约；`--taskbar-watchdog` 子进程在代理被强杀时恢复状态文件并清理；
      - `WF_CMD_WINDOW_SET_RECT`：主命令循环每次批量弹出命令，同一 HWND 的多条 `SET_RECT` 只保留最新一条（跳过旧目标），避免重窗口追赶过期尺寸；校验宽高 ≥120/80，如果最小化或最大化先 `SW_RESTORE`，然后 `SetWindowPos(hwnd, NULL, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE)`，记录 before/after 日志；
      - `WF_CMD_HELLO`：在锁内把所有 `g_wins` 重新以 `WINDOW_ADD` 推一遍（用于客户端新连接或匹配词变化）。
    - 每次循环 `Sleep(1)`。
 
-**重要细节**：WGC 帧表面尺寸按 `GetWindowRect` 外框分配，但可见窗口内容绘制在纹理内部，四周有透明内边距，内缩量在普通窗口与最大化窗口不同；agent 扫描 alpha 通道得到不透明内容包围盒作为 `(vis_x,vis_y,content_w,content_h)`，客户端标题栏模式按该区域裁剪，保证普通/最大化都没有黑边。`cx/cy/cw/ch` 是客户区相对可见窗口原点的偏移和客户区大小，`tex_x/tex_y` 是可见窗口原点在 guest 屏幕的坐标（`fb.left/fb.top`，标题栏模式初始窗口尺寸用 `cw+max(0,cx)+1` 估算可见窗口大小）。GDI 回退捕获本身只截取可见窗口区域，也按同一套字段填写。协议里保留 `wx/wy/ww/wh` 为 `GetWindowRect` 外框（Windows 逻辑坐标），用于请求 `SetWindowPos` 时保持位置。
+**重要细节**：`WfEvent.fx/fy/fw/fh` 与 `WfFrameDesc.tex_x/tex_y` 来自 DWM `DWMWA_EXTENDED_FRAME_BOUNDS`，是可见窗口（含 1px 边框）的规范矩形；最大化时 Win10 客户区会超出可见帧（`cy=-8`），因此宿主尺寸/鼠标映射/边框都必须使用 `fw/fh`，不能再用 `cw+max(0,cx)+1` 反推（旧代理未填 `fw/fh` 时客户端保留该回退）。`cx/cy/cw/ch` 是客户区相对可见帧原点的偏移和大小。协议保留 `wx/wy/ww/wh` 为 `GetWindowRect` 外框（Windows 逻辑坐标），用于请求 `SetWindowPos` 时保持位置。
 
 ---
 

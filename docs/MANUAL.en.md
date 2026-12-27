@@ -173,7 +173,15 @@ simultaneously causes them to compete for events/frames and input.
 - Linux-native titlebar mode removes only the Windows titlebar and keeps the Windows menu
   bar plus client area. `--windows-titlebar` mode displays the complete visible Windows window.
 - Maximize/restore and fullscreen transitions are synchronized both ways between the guest
-  and host, including host-initiated unmaximize or tiling/snapping.
+  and host, including host-initiated unmaximize or tiling/snapping. When a Linux window is
+  maximized or fullscreen, the agent temporarily turns on Windows taskbar auto-hide so the
+  guest work area becomes the full monitor and the frame matches 1:1 without vertical
+  stretching. The original taskbar state is restored when the window is restored or closed,
+  when the client exits or stops responding, or when the agent is terminated/restarted (a
+  detached watchdog also restores it if the agent is killed abruptly).
+- The 1 px Windows window border is part of the canonical DWM visible-frame crop and is
+  always written with opaque alpha, so it remains visible and consistent across WGC and
+  PrintWindow capture states instead of disappearing or blending into the desktop.
 - Windows resize restrictions are honored: fixed-size dialogs (no `WS_THICKFRAME`) are
   non-resizable on Linux, and `WM_GETMINMAXINFO` tracking limits are propagated so resizable
   windows cannot be shrunk below their Windows minimum size or enlarged beyond their maximum.
@@ -205,6 +213,8 @@ process/parent application.
   `[launch]`, `[usb]`).
 - Match terms: `~/.config/winferry-appcenter/match_terms.txt` (kept for compatibility).
 - Client state/log: `~/.local/state/winferry-appcenter/client.log` and `client.pid`.
+- Guest taskbar lease state (temporary): `C:\Windows\Temp\winferry-taskbar-state.txt`;
+  removed after the taskbar is restored.
 - Generated app desktop entries/icons: `~/.local/share/applications/winferry-*.desktop`,
   `~/.local/share/icons/hicolor/64x64/apps/winferry-*.png`.
 

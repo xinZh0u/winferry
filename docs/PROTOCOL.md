@@ -21,8 +21,8 @@ host_addr  = mmap_base + page_off[page_index] + in_page
 | 常量 | 偏移 | 容量 | 说明 |
 | --- | --- | --- | --- |
 | `WF_CTL_OFF` | 0 | 4 KiB | 控制块 `WfControl` |
-| `WF_EVT_OFF` | 4096 | 256 × 320 B | 窗口事件环 `WfEvent` |
-| `WF_CMD_OFF` | 90112 | 256 × 64 B | 宿主→代理命令环 `WfCommand` |
+| `WF_EVT_OFF` | 4096 | 256 × 352 B | 窗口事件环 `WfEvent` |
+| `WF_CMD_OFF` | 94208 | 256 × 64 B | 宿主→代理命令环 `WfCommand` |
 | `WF_INPUT_OFF` | 110592 | 1024 × 48 B | 宿主→代理输入环 `WfInputEvent` |
 | `WF_FRAME_OFF` | 163840 | 256 × 128 B | 帧描述符环 `WfFrameDesc` |
 | `WF_DATA_OFF` | 1048576 | 48 MiB | 帧像素数据环（BGRA8 紧密排列） |
@@ -39,7 +39,7 @@ host_addr  = mmap_base + page_off[page_index] + in_page
 | 偏移 | 字段 | 说明 |
 | --- | --- | --- |
 | 0 | `char magic[8]` | 固定 `"WFCTL001"` |
-| 8 | `uint32_t version` | 协议版本，当前 1 |
+| 8 | `uint32_t version` | 协议版本，当前 2（`WfEvent` 增补 DWM 可见帧/工作区字段） |
 | 12 | `uint32_t page_size` | 4096 |
 | 16 | `uint32_t total_pages` | AWE 总页数 16384 |
 | 20 | `uint32_t buffer_id` | 代理缓冲区 ID（当前 1） |
@@ -85,7 +85,7 @@ host_addr  = mmap_base + page_off[page_index] + in_page
 - Windows 文本变化：代理写 `WF_CLIP_OFF`、`clip_len`、`clip_source=1`，`InterlockedExchange64` 把 `clip_seq` 设为 `last_seq+1`。
 - Linux 每 80ms 检查 `clip_seq`，变化且 `source==1` 时更新 `GdkClipboard`；通过 `app->clip_text` 比较抑制自己刚写入触发的回声。
 
-## 3. 事件环 `WfEvent`（320 字节，代理→客户端）
+## 3. 事件环 `WfEvent`（352 字节，代理→客户端）
 
 ```c
 typedef struct WfEvent {
@@ -93,14 +93,17 @@ typedef struct WfEvent {
     uint32_t flags;         // WF_EVTF_* 位标志
     uint64_t window_id;     // Windows HWND
     uint32_t pid;
-    uint32_t reserved;
+    int32_t  menu_h;        // Windows 菜单栏高度（Linux 原生标题栏模式保留）
     int32_t  wx, wy, ww, wh; // 外框矩形 GetWindowRect（guest 屏幕坐标）
-    int32_t  cx, cy, cw, ch; // 客户区在可见帧内的偏移 + 客户区大小
+    int32_t  cx, cy, cw, ch; // 客户区相对可见帧原点的偏移 + 客户区大小
     uint32_t dpi;
     int32_t  caret_x, caret_y, caret_w, caret_h; // 文本光标相对客户区；w/h<=0 表示未知
     char     title[184];    // UTF-8，NUL 填充
     char     cls[52];       // 窗口类名 UTF-8
-    uint8_t  pad[8];
+    uint16_t min_w, min_h;  // WM_GETMINMAXINFO 外框最小尺寸（0=未指定）
+    uint16_t max_w, max_h;  // WM_GETMINMAXINFO 外框最大尺寸（0=未指定）
+    int32_t  fx, fy, fw, fh; // DWM 扩展边框（可见窗口，含 1px 边框）原点和宽高
+    int32_t  work_x, work_y, work_w, work_h; // 采样时的 guest 主工作区 rcWork
 } WfEvent;
 ```
 
@@ -120,6 +123,7 @@ typedef struct WfEvent {
 - `WINDOW_ADD`/`UPDATE` 携带当前完整窗口信息；`REMOVE` 只需要 `window_id`（其余字段可为 0）。
 - 客户端启动或收到 `WF_CMD_HELLO` 后，代理会把当前所有窗口以 `WINDOW_ADD` 重新推一遍，因此客户端可随时重连/重载匹配词。
 - 事件环每 120ms watcher 轮询产生；帧描述符（下一节）里的几何更“新鲜”，客户端同时用帧描述符更新 `cw/ch/content_w/h`。
+- `fx/fy/fw/fh` 是 `DWMWA_EXTENDED_FRAME_BOUNDS` 的可见帧矩形，必须显式下发：最大化窗口的客户区会超出可见帧（例如 Win10 最大化时 `cy=-8`、客户区高度比可见帧多 8px），只靠 `cx/cy/cw/ch` 无法还原可见窗口尺寸；客户端用 `fw/fh` 做 1:1 排版、鼠标/IME 坐标映射和边框裁剪。旧代理未填 `fw/fh` 时客户端回退到旧的 `cw+max(0,cx)+1` 公式。
 
 ## 4. 命令环 `WfCommand`（64 字节，客户端→代理）
 
@@ -142,8 +146,12 @@ typedef struct WfCommand {
 | `WF_CMD_WINDOW_FOCUS` | 5 | 强制窗口到前台（`force_foreground`） |
 | `WF_CMD_WINDOW_SET_RECT` | 6 | `a=x, b=y, c=外框宽, d=外框高`（guest 屏幕像素）；若最小化/最大化先 `SW_RESTORE`，再 `SetWindowPos(...SWP_NOZORDER|SWP_NOACTIVATE)` |
 | `WF_CMD_HELLO` | 7 | 重新发送当前所有窗口的 `WINDOW_ADD` 快照 |
+| `WF_CMD_WINDOW_RESTORE` | 8 | 恢复 guest 窗口（`SW_RESTORE`）并释放该窗口的任务栏租约 |
+| `WF_CMD_WINDOW_MAXIMIZE` | 9 | 让 guest 窗口最大化；`flags & WF_CMDF_ZOOM_TASKBAR` 时先临时开启任务栏自动隐藏（`a`=客户端 session token），使工作区变成整屏后再最大化 |
+| `WF_CMD_CLIENT_HEARTBEAT` | 10 | 客户端每秒发送的存活心跳；`a`=客户端 session token，代理按 token 在窗口租约丢失 5 秒后恢复任务栏 |
+| `WF_CMD_CLIENT_SHUTDOWN` | 11 | 客户端正常退出时释放 `a`=session token 拥有的全部任务栏租约（不恢复/不关闭窗口） |
 
-`window_id == 0` 只对 `HELLO` 有意义；其他命令对 0 无操作。
+`window_id == 0` 只对 `HELLO`、`CAPTURE_*`、心跳/退出等全局命令有意义；其余窗口命令对 0 无操作。`flags` 在 `WF_CMD_WINDOW_MAXIMIZE` 中使用 `WF_CMDF_ZOOM_TASKBAR`（0x1）：客户端最大化或全屏宿主窗口时临时 auto-hide Windows 任务栏，让 `rcWork == rcMonitor`；退出最大化/全屏或客户端消失后恢复原任务栏状态。
 
 ## 5. 输入环 `WfInputEvent`（48 字节，客户端→代理）
 
@@ -178,25 +186,28 @@ typedef struct WfFrameDesc {
     uint32_t format;      // WF_FMT_BGRA8 = 1
     uint64_t window_id;
     uint32_t seq;         // 递增序号（当前是 frame_head+1）
-    uint32_t width;       // WGC 帧纹理宽（含不可见 DWM 边距）
-    uint32_t height;      // WGC 帧纹理高
-    uint32_t content_w;   // 可见 WGC 帧宽（不含不可见 DWM 边框）
-    uint32_t content_h;   // 可见 WGC 帧高
+    uint32_t width;       // 交付给客户端的可见帧宽（已按 DWM 边框裁剪）
+    uint32_t height;      // 交付给客户端的可见帧高
+    uint32_t content_w;   // 与 width 相同（兼容字段）
+    uint32_t content_h;   // 与 height 相同（兼容字段）
     uint32_t data_off;    // 在数据环内的起始偏移（客户端实际按 data_tail 顺序计算 ring_off）
     uint32_t data_len;    // 本帧字节数 = width * height * 4
     int32_t  wx, wy, ww, wh; // 捕获时外框矩形（GetWindowRect）
-    int32_t  cx, cy, cw, ch; // 客户区相对帧原点的偏移 + 客户区大小
+    int32_t  cx, cy, cw, ch; // 客户区相对可见帧原点的偏移 + 客户区大小
     uint64_t timestamp_ms;
-    uint8_t  pad[44];
+    int32_t  vis_x, vis_y; // 标题栏模式裁剪起点（当前为 0,0）
+    int32_t  tex_x, tex_y; // 可见帧在 guest 屏幕中的原点（DWM 边框 left/top）
+    int32_t  def_x, def_y, def_w, def_h; // Linux 原生标题栏模式裁剪区域（菜单栏+客户区）
+    uint8_t  pad[12];
 } WfFrameDesc;
 ```
 
 ### 6.1 像素格式与裁剪
 
 - 像素格式 BGRA8，紧密排列，每行 `width * 4` 字节（staging texture 的 RowPitch 在代理端已按行拷贝成紧密排列）。
-- `frame_texture` 尺寸 `(width,height)` 可能比可见窗口大：WGC 纹理右侧/底部包含不可见的 DWM 阴影边距。真正显示时：
-  - `--windows-titlebar`：裁剪 `(0, 0, min(content_w,width), min(content_h,height))`，显示完整可见窗口（含 Windows 标题栏与边框）；
-  - 默认模式：裁剪 `(cx, cy, cw, ch)`，只显示客户区，由 Linux 窗口自己的标题栏装饰。
+- 代理不再通过扫描像素 alpha 推导裁剪框，而是按 `DWMWA_EXTENDED_FRAME_BOUNDS` 的可见窗口矩形做规范裁剪（WGC 取纹理左上 `(0,0)` 起 `fw×fh`，PrintWindow 取 `fb-wr` 偏移起 `vw×vh`），并把交付像素的 alpha 强制为 255。这样外层 1px 窗口边框不会因 WGC 偶发 alpha=0 被当作透明 padding 裁掉，也不会与 Linux 背景混合而时隐时现。
+  - `--windows-titlebar`：直接显示完整可见窗口（含 Windows 标题栏、1px 边框与菜单栏）；
+  - 默认模式：裁剪 `def_x/def_y/def_w/def_h`（Windows 菜单栏 + 客户区，不含 Windows 标题栏），由 Linux 窗口自己的标题栏装饰。
 - 帧描述符每次产生时会现场读取当前窗口几何，因此它比 120ms 事件 watcher 更及时；客户端 `wf_on_frame()` 会用帧描述符的 `cx/cy/cw/ch` 更新 `WinState`，并触发 `wf_win_geometry_changed(st,"frame")` 用于缩放确认。
 
 ### 6.2 客户端读帧策略
@@ -208,7 +219,7 @@ typedef struct WfFrameDesc {
 代理把 AWE 物理页号写到 `C:\Windows\Temp\winferry-shm.txt`（临时文件 + `MoveFileEx` 原子替换），格式：
 
 ```text
-magic=WFBUF001 version=1 buffer_id=1 pages=16384 page_size=4096 size_mb=64 pid=<agent_pid>
+magic=WFBUF001 version=2 buffer_id=1 pages=16384 page_size=4096 size_mb=64 pid=<agent_pid>
 0 0x<pfn0>
 1 0x<pfn1>
 ...

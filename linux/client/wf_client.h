@@ -106,6 +106,9 @@ struct WinState {
     gboolean guest_minimized;
     gboolean guest_maximized;
     gboolean guest_maximize_pending;
+    gboolean host_fullscreen; /* actual host fullscreen state (for logging/state) */
+    gboolean taskbar_lease;   /* agent currently auto-hides taskbar for this zoomed window */
+    gint64 guest_maximize_pending_until_us; /* ignore transient non-maximized events during transition */
     gboolean host_align_active;
     int host_align_attempts;
     GtkContentFit content_fit;
@@ -149,6 +152,8 @@ struct App {
     guint64 clip_seq;
     char *clip_text; /* last known text (host or guest) */
     gint64 last_clip_poll_us;
+    gint64 last_heartbeat_us;
+    uint32_t session_id; /* per-client token for fullscreen taskbar liveness */
 };
 
 /* ---- utility shared by client modules ---- */
@@ -159,6 +164,17 @@ void wf_client_log(const char *fmt, ...) G_GNUC_PRINTF(1, 2);
 char *wf_safe_str(const char *buf, gsize cap);
 void wf_app_send_text(App *app, guint64 wid, const char *utf8);
 void wf_app_command(App *app, uint32_t type, guint64 wid, int32_t a, int32_t b, int32_t c, int32_t d);
+void wf_app_command_flags(App *app, uint32_t type, uint32_t flags, guint64 wid,
+                          int32_t a, int32_t b, int32_t c, int32_t d);
+
+/* Forwarded event geometry helpers. fw/fh are explicit DWM visible-frame dimensions;
+ * fall back to the legacy client-offset formula only if an older agent omits them. */
+static inline int wf_ev_frame_w(const WfEvent *ev) {
+    return ev->fw > 0 ? ev->fw : ev->cw + (ev->cx > 0 ? ev->cx : 0) + 1;
+}
+static inline int wf_ev_frame_h(const WfEvent *ev) {
+    return ev->fh > 0 ? ev->fh : ev->ch + (ev->cy > 0 ? ev->cy : 0) + 1;
+}
 
 /* ---- window.c ---- */
 WinState *wf_window_find(App *app, guint64 wid);
@@ -192,7 +208,8 @@ void wf_resize_cancel_timers(WinState *st);
 void wf_on_window_configure(WinState *st);
 void wf_set_guest_maximized(WinState *st, gboolean maximized);
 void wf_handle_host_unmaximized(WinState *st);
-void wf_handle_host_maximized(WinState *st);
+void wf_handle_host_maximized(WinState *st, gboolean fullscreen);
+void wf_handle_host_window_state(WinState *st, gboolean host_maximized, gboolean host_fullscreen);
 void wf_update_content_fit(WinState *st);
 void wf_view_set_texture(GtkWidget *view, GdkTexture *texture);
 void wf_view_set_fit(GtkWidget *view, GtkContentFit fit);

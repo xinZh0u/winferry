@@ -288,6 +288,10 @@ gboolean wf_on_frame(App *app, const WfFrameDesc *d, guint8 *payload) {
 void wf_poll_tick(App *app) {
     WfGuestMem *gm = &app->gm;
     gint64 now = now_us();
+    if (now - app->last_heartbeat_us >= 1000000) {
+        wf_app_command(app, WF_CMD_CLIENT_HEARTBEAT, 0, (int32_t)app->session_id, 0, 0, 0);
+        app->last_heartbeat_us = now;
+    }
     if (app->match_file && *app->match_file && now - app->last_match_reload_us >= 400 * 1000) {
         app->last_match_reload_us = now;
         wf_reload_match_terms(app, FALSE);

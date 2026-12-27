@@ -29,6 +29,7 @@
 #include <dxgi.h>
 #include <dwmapi.h>
 #include <psapi.h>
+#include <shellapi.h>
 #include <winver.h>
 #include <roapi.h>
 #include <winstring.h>
@@ -161,43 +162,20 @@ static bool input_pop(WfInputEvent& out) {
 }
 
 // returns seq on success, 0 on drop
-// returns seq on success, 0 on drop
 static uint32_t frame_push(uint64_t hwnd, const uint8_t* pixels, uint32_t w, uint32_t h,
-                           uint32_t content_w, uint32_t content_h,
+                           int32_t src_x, int32_t src_y, uint32_t out_w, uint32_t out_h,
                            const RECT& wrext, const RECT& crect, uint32_t cx, uint32_t cy,
-                           int32_t vis_x, int32_t vis_y, int32_t tex_x, int32_t tex_y,
-                           int32_t menu_h) {
-    (void)content_w; (void)content_h; (void)vis_x; (void)vis_y;
-    // WGC renders the visible window content inset inside the outer-rect texture (transparent
-    // padding has alpha 0). Find the full opaque alpha bounding box from the four edges so we can
-    // ship only the tight visible content through the shared ring. This also keeps the ring cost
-    // low when WGC uses a fixed oversized frame pool that never needs Recreate on resize.
-    int32_t bx0 = 0, by0 = 0, bx1 = (int32_t)w, by1 = (int32_t)h;
-    {
-        auto row_opaque = [&](int32_t y) {
-            const uint8_t* row = pixels + (size_t)y * w * 4;
-            for (uint32_t x = 0; x < w; ++x) if (row[(size_t)x * 4 + 3] != 0) return true;
-            return false;
-        };
-        int32_t top = 0;
-        while (top < (int32_t)h && !row_opaque(top)) ++top;
-        if (top < (int32_t)h) {
-            int32_t bot = (int32_t)h - 1;
-            while (bot > top && !row_opaque(bot)) --bot;
-            auto col_opaque = [&](int32_t x) {
-                for (int32_t y = top; y <= bot; ++y)
-                    if (pixels[((size_t)y * w + (size_t)x) * 4 + 3] != 0) return true;
-                return false;
-            };
-            int32_t left = 0;
-            while (left < (int32_t)w && !col_opaque(left)) ++left;
-            int32_t right = (int32_t)w - 1;
-            while (right > left && !col_opaque(right)) --right;
-            if (left <= right) { bx0 = left; by0 = top; bx1 = right + 1; by1 = bot + 1; }
-        }
+                           int32_t tex_x, int32_t tex_y, int32_t menu_h) {
+    // Crop the canonical visible-frame rectangle instead of deriving a bounding box from
+    // alpha values. WGC/DWM can report alpha 0 on the outer 1px window border, which used
+    // to trim that border away; forcing opaque alpha also prevents the host texture from
+    // blending the border into the Linux background.
+    if (out_w == 0 || out_h == 0 || src_x < 0 || src_y < 0 ||
+        (uint64_t)src_x + out_w > w || (uint64_t)src_y + out_h > h) {
+        logmsg("frame_push invalid crop hwnd=%p src=(%d,%d) out=%ux%u tex=%ux%u",
+               (void*)hwnd, src_x, src_y, out_w, out_h, w, h);
+        return 0;
     }
-    const uint32_t out_w = (uint32_t)std::max<int32_t>(1, bx1 - bx0);
-    const uint32_t out_h = (uint32_t)std::max<int32_t>(1, by1 - by0);
     const uint32_t row_bytes = out_w * 4;
     const uint64_t len64 = (uint64_t)row_bytes * out_h;
     if (len64 > WF_DATA_SIZE) return 0;
@@ -211,12 +189,15 @@ static uint32_t frame_push(uint64_t hwnd, const uint8_t* pixels, uint32_t w, uin
     if ((fh - ft) < WF_FRAME_CAP && data_free >= len) {
         uint32_t off = (uint32_t)(dh % WF_DATA_SIZE);
         uint8_t* data_base = g_buf + WF_DATA_OFF;
+        std::vector<uint8_t> row(row_bytes);
         for (uint32_t y = 0; y < out_h; ++y) {
+            const uint8_t* srcrow = pixels + ((size_t)(src_y + (int32_t)y) * w + (size_t)src_x) * 4;
+            memcpy(row.data(), srcrow, row_bytes);
+            for (uint32_t x = 3; x < row_bytes; x += 4) row[x] = 255;
             uint32_t dstpos = (uint32_t)((dh + (uint64_t)y * row_bytes) % WF_DATA_SIZE);
             uint32_t first = (uint32_t)std::min<uint64_t>(row_bytes, WF_DATA_SIZE - dstpos);
-            const uint8_t* srcrow = pixels + ((size_t)(by0 + (int32_t)y) * w + (size_t)bx0) * 4;
-            memcpy(data_base + dstpos, srcrow, first);
-            if (first < row_bytes) memcpy(data_base, srcrow + first, row_bytes - first);
+            memcpy(data_base + dstpos, row.data(), first);
+            if (first < row_bytes) memcpy(data_base, row.data() + first, row_bytes - first);
         }
         MemoryBarrier();
         InterlockedExchange64((volatile LONG64*)&g_ctl->data_head, (LONG64)(dh + len));
@@ -257,6 +238,8 @@ struct WinInfo {
     std::wstring title, cls;
     DWORD pid = 0;
     RECT rect{};
+    RECT frame{0, 0, 0, 0};      /* DWM extended frame bounds (visible frame including 1px border) */
+    RECT workarea{0, 0, 0, 0};   /* primary work area when the window was sampled */
     POINT frame_origin{0, 0};   /* DWM extended frame bounds origin (WGC capture frame origin) */
     POINT client_origin{};
     int cw = 0, ch = 0;
@@ -272,6 +255,215 @@ struct WinInfo {
 
 static std::map<HWND, WinInfo> g_wins;
 static CRITICAL_SECTION g_wins_cs;
+/* Incremented around command-initiated window/taskbar transitions. The watcher samples a
+ * generation before EnumWindows and discards its snapshot if a transition happened while it
+ * was collecting data, so clients never observe the intermediate SW_RESTORE/workarea state. */
+static volatile LONG g_transition_gen = 0;
+
+// ------------------------------------------------------------------ fullscreen taskbar suppression
+// Fullscreen host forwarding temporarily enables Windows taskbar auto-hide so the guest
+// work area becomes the full monitor. The original appbar state is persisted before the
+// change and restored on exit, window close, client heartbeat timeout, or agent restart.
+static const wchar_t* kTaskbarStateFile = L"C:\\Windows\\Temp\\winferry-taskbar-state.txt";
+static CRITICAL_SECTION g_taskbar_cs;
+static std::map<HWND, uint32_t> g_fullscreen_wins; /* HWND -> owning client session token */
+static std::map<uint32_t, ULONGLONG> g_client_hb;  /* client session token -> last heartbeat */
+static bool g_taskbar_changed = false;
+static UINT_PTR g_taskbar_orig_state = 0;
+
+static bool write_taskbar_state_file(UINT_PTR state) {
+    std::wstring tmp = std::wstring(kTaskbarStateFile) + L".tmp";
+    FILE* f = _wfopen(tmp.c_str(), L"wb");
+    if (!f) return false;
+    bool ok = fprintf(f, "%llu\n", (unsigned long long)state) > 0;
+    fclose(f);
+    if (!ok) { DeleteFileW(tmp.c_str()); return false; }
+    if (!MoveFileExW(tmp.c_str(), kTaskbarStateFile, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+static void taskbar_wait_workarea(bool want_full) {
+    int sw = GetSystemMetrics(SM_CXSCREEN);
+    int sh = GetSystemMetrics(SM_CYSCREEN);
+    for (int i = 0; i < 15; i++) {
+        RECT wa{};
+        if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0)) {
+            int ww = wa.right - wa.left, wh = wa.bottom - wa.top;
+            bool full = ww >= sw - 1 && wh >= sh - 1;
+            if (full == want_full) return;
+        }
+        Sleep(40);
+    }
+}
+
+static void taskbar_apply_state(UINT_PTR state, bool log_recover) {
+    HWND tb = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!tb) return;
+    APPBARDATA abd{};
+    abd.cbSize = sizeof(abd);
+    abd.hWnd = tb;
+    abd.lParam = (LPARAM)state;
+    SHAppBarMessage(ABM_SETSTATE, &abd);
+    if (log_recover)
+        logmsg("recovered taskbar state=%llu from stale fullscreen session", (unsigned long long)state);
+}
+
+static void taskbar_recover_stale_state() {
+    FILE* f = _wfopen(kTaskbarStateFile, L"rb");
+    if (!f) return;
+    unsigned long long state = 0;
+    bool have = fscanf(f, "%llu", &state) == 1;
+    fclose(f);
+    if (have) taskbar_apply_state((UINT_PTR)state, true);
+    DeleteFileW(kTaskbarStateFile);
+}
+
+// Caller must hold g_taskbar_cs. Returns true if the taskbar state was actually restored.
+static bool taskbar_restore_locked(const char* reason) {
+    if (!g_taskbar_changed) return false;
+    UINT_PTR orig = g_taskbar_orig_state;
+    g_taskbar_changed = false;
+    g_fullscreen_wins.clear();
+    taskbar_apply_state(orig, false);
+    DeleteFileW(kTaskbarStateFile);
+    logmsg("taskbar auto-hide restored reason=%s state=%llu", reason, (unsigned long long)orig);
+    taskbar_wait_workarea(false);
+    return true;
+}
+
+static bool taskbar_acquire_fullscreen(HWND hwnd, uint32_t owner) {
+    EnterCriticalSection(&g_taskbar_cs);
+    g_fullscreen_wins[hwnd] = owner;
+    g_client_hb[owner] = GetTickCount64();
+    bool toggled = false;
+    if (!g_taskbar_changed) {
+        HWND tb = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (tb) {
+            APPBARDATA abd{};
+            abd.cbSize = sizeof(abd);
+            abd.hWnd = tb;
+            UINT_PTR orig = (UINT_PTR)SHAppBarMessage(ABM_GETSTATE, &abd);
+            if (!(orig & ABS_AUTOHIDE)) {
+                if (write_taskbar_state_file(orig)) {
+                    g_taskbar_orig_state = orig;
+                    g_taskbar_changed = true;
+                    taskbar_apply_state(orig | ABS_AUTOHIDE, false);
+                    toggled = true;
+                    logmsg("taskbar auto-hide enabled for zoomed hwnd=%p owner=%u orig_state=%llu",
+                           (void*)hwnd, owner, (unsigned long long)orig);
+                    taskbar_wait_workarea(true);
+                } else {
+                    logmsg("taskbar auto-hide skipped: cannot persist original state");
+                }
+            }
+        }
+    }
+    LeaveCriticalSection(&g_taskbar_cs);
+    return toggled;
+}
+
+static bool taskbar_release_fullscreen(HWND hwnd, const char* reason) {
+    EnterCriticalSection(&g_taskbar_cs);
+    if (hwnd) g_fullscreen_wins.erase(hwnd);
+    bool restored = false;
+    if (g_fullscreen_wins.empty()) restored = taskbar_restore_locked(reason);
+    LeaveCriticalSection(&g_taskbar_cs);
+    return restored;
+}
+
+static void taskbar_note_heartbeat(uint32_t owner, ULONGLONG now) {
+    EnterCriticalSection(&g_taskbar_cs);
+    g_client_hb[owner] = now;
+    for (auto it = g_client_hb.begin(); it != g_client_hb.end();) {
+        bool owns = false;
+        for (const auto& kv : g_fullscreen_wins) if (kv.second == it->first) { owns = true; break; }
+        if (!owns && now - it->second > 60000) it = g_client_hb.erase(it);
+        else ++it;
+    }
+    LeaveCriticalSection(&g_taskbar_cs);
+}
+
+static void taskbar_check_client_timeout(ULONGLONG now) {
+    EnterCriticalSection(&g_taskbar_cs);
+    if (!g_fullscreen_wins.empty()) {
+        bool removed = false;
+        for (auto it = g_fullscreen_wins.begin(); it != g_fullscreen_wins.end();) {
+            auto hb = g_client_hb.find(it->second);
+            if (hb == g_client_hb.end() || now - hb->second > 5000) {
+                logmsg("taskbar fullscreen owner timeout hwnd=%p owner=%u", (void*)it->first, it->second);
+                it = g_fullscreen_wins.erase(it);
+                removed = true;
+            } else ++it;
+        }
+        if (removed && g_fullscreen_wins.empty()) taskbar_restore_locked("client heartbeat timeout");
+    }
+    LeaveCriticalSection(&g_taskbar_cs);
+}
+
+static void taskbar_release_session(uint32_t owner) {
+    EnterCriticalSection(&g_taskbar_cs);
+    bool removed = false;
+    for (auto it = g_fullscreen_wins.begin(); it != g_fullscreen_wins.end();) {
+        if (it->second == owner) { it = g_fullscreen_wins.erase(it); removed = true; }
+        else ++it;
+    }
+    if (removed && g_fullscreen_wins.empty()) taskbar_restore_locked("client shutdown");
+    LeaveCriticalSection(&g_taskbar_cs);
+}
+
+static int run_taskbar_watchdog(unsigned long pid) {
+    /* Detached child of the agent: if the agent dies without restoring the taskbar
+     * (TerminateProcess, crash, Stop-Process), restore the persisted original state as
+     * soon as the primary process exits. A graceful exit deletes the state file first,
+     * so the watchdog then has nothing to do. */
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
+    if (h) {
+        WaitForSingleObject(h, INFINITE);
+        CloseHandle(h);
+    }
+    Sleep(100);
+    FILE* f = _wfopen(kTaskbarStateFile, L"rb");
+    if (!f) return 0;
+    unsigned long long state = 0;
+    bool have = fscanf(f, "%llu", &state) == 1;
+    fclose(f);
+    if (have) taskbar_apply_state((UINT_PTR)state, false);
+    DeleteFileW(kTaskbarStateFile);
+    return 0;
+}
+
+static void taskbar_spawn_watchdog() {
+    wchar_t exe[MAX_PATH];
+    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return;
+    wchar_t cmd[MAX_PATH + 64];
+    swprintf(cmd, MAX_PATH + 64, L"\"%ls\" --taskbar-watchdog %lu", exe,
+             (unsigned long)GetCurrentProcessId());
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    DWORD flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB;
+    BOOL ok = CreateProcessW(exe, cmd, nullptr, nullptr, FALSE, flags, nullptr, nullptr, &si, &pi);
+    if (!ok) {
+        flags &= ~CREATE_BREAKAWAY_FROM_JOB;
+        ok = CreateProcessW(exe, cmd, nullptr, nullptr, FALSE, flags, nullptr, nullptr, &si, &pi);
+    }
+    if (ok) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        logmsg("taskbar watchdog started for pid=%lu", (unsigned long)GetCurrentProcessId());
+    } else {
+        logmsg("taskbar watchdog spawn failed err=%lu", (unsigned long)GetLastError());
+    }
+}
+
+static void taskbar_atexit_cleanup() {
+    EnterCriticalSection(&g_taskbar_cs);
+    taskbar_restore_locked("agent exit");
+    LeaveCriticalSection(&g_taskbar_cs);
+}
 
 /* Shell/desktop chrome and transient composition helpers are not user applications. Console
  * windows (ConsoleWindowClass: cmd/PowerShell) and UWP/UMA hosts (ApplicationFrameWindow) are
@@ -362,7 +554,10 @@ static bool get_window_info(HWND hwnd, WinInfo& wi) {
     wi.title = title; wi.cls = wcls; wi.pid = pid;
     RECT fb{};
     if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &fb, sizeof(fb)))) fb = r;
-    wi.rect = r; wi.frame_origin = {fb.left, fb.top}; wi.client_origin = p; wi.cw = cr.right; wi.ch = cr.bottom;
+    RECT wa{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    wi.rect = r; wi.frame = fb; wi.workarea = wa;
+    wi.frame_origin = {fb.left, fb.top}; wi.client_origin = p; wi.cw = cr.right; wi.ch = cr.bottom;
     wi.menu_h = query_menu_height(hwnd, fb, p);
     // Text caret rect (client coords) for positioning the host IME candidate window.
     // GUITHREADINFO.rcCaret is in client coordinates of gti.hwndCaret (often a child EDIT/RichEdit
@@ -420,6 +615,10 @@ static void fill_event(WfEvent& e, uint32_t type, const WinInfo& w, uint32_t ext
     e.menu_h = w.menu_h;
     e.min_w = w.min_w; e.min_h = w.min_h;
     e.max_w = w.max_w; e.max_h = w.max_h;
+    e.fx = w.frame.left; e.fy = w.frame.top;
+    e.fw = w.frame.right - w.frame.left; e.fh = w.frame.bottom - w.frame.top;
+    e.work_x = w.workarea.left; e.work_y = w.workarea.top;
+    e.work_w = w.workarea.right - w.workarea.left; e.work_h = w.workarea.bottom - w.workarea.top;
     e.dpi = w.dpi;
     if (w.has_caret) {
         e.caret_x = w.caret.left; e.caret_y = w.caret.top;
@@ -673,14 +872,14 @@ static void capture_gdi_fallback(HWND hwnd, std::shared_ptr<CaptureTask> task, b
              * visible frame when the pixels actually changed, avoiding a full 2M-pixel
              * mask pass every polling iteration. */
             bool changed = last_raw.size() != n || memcmp(dib_bits, last_raw.data(), n) != 0;
+            int x0 = vx < 0 ? 0 : vx;
+            int y0 = vy < 0 ? 0 : vy;
+            int x1 = vx + vw > width ? width : vx + vw;
+            int y1 = vy + vh > height ? height : vy + vh;
             if (changed) {
                 last_raw.assign(dib_bits, dib_bits + n);
                 last_change = now;
                 if (frame.size() != n) frame.resize(n);
-                int x0 = vx < 0 ? 0 : vx;
-                int y0 = vy < 0 ? 0 : vy;
-                int x1 = vx + vw > width ? width : vx + vw;
-                int y1 = vy + vh > height ? height : vy + vh;
                 for (int y = 0; y < height; ++y) {
                     uint8_t* dst = frame.data() + (size_t)y * row_bytes;
                     if (y < y0 || y >= y1 || x1 <= x0) {
@@ -700,8 +899,8 @@ static void capture_gdi_fallback(HWND hwnd, std::shared_ptr<CaptureTask> task, b
                 uint32_t cx = (uint32_t)(cp.x - fb.left), cy = (uint32_t)(cp.y - fb.top);
                 int32_t mh = query_menu_height(hwnd, fb, cp);
                 uint32_t seq = frame_push((uint64_t)(uintptr_t)hwnd, frame.data(), (uint32_t)width, (uint32_t)height,
-                                          (uint32_t)vw, (uint32_t)vh, wr, cr, cx, cy,
-                                          0, 0, fb.left, fb.top, mh);
+                                          x0, y0, (uint32_t)std::max(0, x1 - x0), (uint32_t)std::max(0, y1 - y0),
+                                          wr, cr, cx, cy, fb.left, fb.top, mh);
                 if (seq) {
                     task->force = false;
                     last_sent = now; ++sent;
@@ -945,7 +1144,6 @@ static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task) {
                                 // the unused right/bottom strip can be black. Crop at (0,0) and express
                                 // client offset relative to fb so titlebar/default modes align exactly.
                                 uint32_t cx = (uint32_t)(cp.x - fb.left), cy = (uint32_t)(cp.y - fb.top);
-                                int32_t vis_x = 0, vis_y = 0;
                                 uint32_t cw_vis = (uint32_t)std::max<LONG>(1, fb.right - fb.left);
                                 uint32_t ch_vis = (uint32_t)std::max<LONG>(1, fb.bottom - fb.top);
                                 if (cw_vis > (uint32_t)width || ch_vis > (uint32_t)height) {
@@ -954,7 +1152,7 @@ static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task) {
                                 }
                                 int32_t mh = query_menu_height(hwnd, fb, cp);
                                 uint32_t seq = frame_push((uint64_t)(uintptr_t)hwnd, cur.data(), (uint32_t)width, (uint32_t)height,
-                                                          cw_vis, ch_vis, wr, cr, cx, cy, vis_x, vis_y, fb.left, fb.top, mh);
+                                                          0, 0, cw_vis, ch_vis, wr, cr, cx, cy, fb.left, fb.top, mh);
                                 if (seq) {
                                     task->force = false;
                                     prev.swap(cur);
@@ -1175,9 +1373,15 @@ static void ensure_app_files(DWORD pid) {
 
 static void watcher_thread() {
     for (;;) {
+        LONG gen_before = g_transition_gen;
         std::vector<WinInfo> cur;
         EnumWindows(enum_windows_cb, (LPARAM)&cur);
         EnterCriticalSection(&g_wins_cs);
+        if (gen_before != g_transition_gen) {
+            LeaveCriticalSection(&g_wins_cs);
+            Sleep(20);
+            continue;
+        }
         // removed
         for (auto it = g_wins.begin(); it != g_wins.end();) {
             bool found = false;
@@ -1195,6 +1399,7 @@ static void watcher_thread() {
                 it = g_wins.erase(it);
                 push_remove(old.hwnd, &old);
                 stop_capture(old.hwnd);
+                taskbar_release_fullscreen(old.hwnd, "window removed");
                 logmsg("window removed hwnd=%p title=%s", (void*)old.hwnd, to_utf8(old.title).c_str());
             } else ++it;
         }
@@ -1217,13 +1422,16 @@ static void watcher_thread() {
                 if (w.flags & WF_EVTF_MINIMIZED) {
                     // Minimized rects are (-32000,-32000,160x28); keep the last valid geometry so
                     // the host window simply iconifies and restores to the right size.
-                    w.rect = o.rect; w.frame_origin = o.frame_origin;
+                    w.rect = o.rect; w.frame = o.frame; w.workarea = o.workarea;
+                    w.frame_origin = o.frame_origin;
                     w.client_origin = o.client_origin; w.cw = o.cw; w.ch = o.ch;
                     w.caret = o.caret; w.has_caret = o.has_caret; w.dpi = o.dpi; w.menu_h = o.menu_h;
                 }
                 bool caret_changed = o.has_caret != w.has_caret ||
                     (w.has_caret && memcmp(&o.caret, &w.caret, sizeof(RECT)) != 0);
                 bool changed = o.title != w.title || memcmp(&o.rect, &w.rect, sizeof(RECT)) != 0 ||
+                               memcmp(&o.frame, &w.frame, sizeof(RECT)) != 0 ||
+                               memcmp(&o.workarea, &w.workarea, sizeof(RECT)) != 0 ||
                                o.cw != w.cw || o.ch != w.ch || o.client_origin.x != w.client_origin.x ||
                                o.client_origin.y != w.client_origin.y || o.menu_h != w.menu_h ||
                                o.min_w != w.min_w || o.min_h != w.min_h ||
@@ -1373,6 +1581,8 @@ static void clipboard_thread() {
 static bool collect_my_windows_original(HWND hwnd) { (void)hwnd; return false; }
 
 int main(int argc, char** argv) {
+    if (argc >= 3 && strcmp(argv[1], "--taskbar-watchdog") == 0)
+        return run_taskbar_watchdog(strtoul(argv[2], nullptr, 10));
     InitializeCriticalSection(&g_log_cs);
     InitializeCriticalSection(&g_frame_cs);
     InitializeCriticalSection(&g_wins_cs);
@@ -1389,6 +1599,10 @@ int main(int argc, char** argv) {
     HMODULE hWgc = LoadLibraryW(L"GraphicsCapture.dll");
     logmsg("=== winferry-agent starting pid=%lu ===", (unsigned long)GetCurrentProcessId());
     logmsg("GraphicsCapture.dll pinned=%d", hWgc ? 1 : 0);
+    InitializeCriticalSection(&g_taskbar_cs);
+    atexit(taskbar_atexit_cleanup);
+    taskbar_recover_stale_state();
+    taskbar_spawn_watchdog();
 
     if (!enable_privilege(SE_LOCK_MEMORY_NAME)) {
         logmsg("ERROR: cannot enable SeLockMemoryPrivilege (err=%lu). Run from admin account with Lock pages in memory right.", (unsigned long)GetLastError());
@@ -1462,38 +1676,65 @@ int main(int argc, char** argv) {
             switch (cmd.type) {
                 case WF_CMD_CAPTURE_START: start_capture(hwnd); break;
                 case WF_CMD_CAPTURE_STOP: stop_capture(hwnd); break;
-                case WF_CMD_WINDOW_CLOSE: if (IsWindow(hwnd)) PostMessageW(hwnd, WM_CLOSE, 0, 0); break;
+                case WF_CMD_CLIENT_HEARTBEAT:
+                    taskbar_note_heartbeat((uint32_t)cmd.a, GetTickCount64());
+                    break;
+                case WF_CMD_CLIENT_SHUTDOWN:
+                    taskbar_release_session((uint32_t)cmd.a);
+                    break;
+                case WF_CMD_WINDOW_CLOSE: {
+                    taskbar_release_fullscreen(hwnd, "window close");
+                    if (IsWindow(hwnd)) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    break;
+                }
                 case WF_CMD_WINDOW_MINIMIZE: if (IsWindow(hwnd)) ShowWindow(hwnd, SW_MINIMIZE); break;
                 case WF_CMD_WINDOW_FOCUS: if (IsWindow(hwnd)) force_foreground(hwnd); break;
                 case WF_CMD_WINDOW_RESTORE: {
                     if (!IsWindow(hwnd)) break;
+                    EnterCriticalSection(&g_wins_cs);
+                    InterlockedIncrement(&g_transition_gen);
                     if (IsIconic(hwnd) || IsZoomed(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+                    /* Restore the guest geometry before restoring the taskbar work area so
+                     * the normal window is not transiently reported as maximized at the old
+                     * work area. */
+                    taskbar_release_fullscreen(hwnd, "restore");
                     logmsg("window restore hwnd=%p iconic=%d zoomed=%d", (void*)hwnd,
                            (int)(IsIconic(hwnd) != FALSE), (int)(IsZoomed(hwnd) != FALSE));
                     WinInfo wi;
                     if (get_window_info(hwnd, wi)) {
-                        EnterCriticalSection(&g_wins_cs);
                         g_wins[hwnd] = wi;
                         WfEvent ue; fill_event(ue, WF_EVT_WINDOW_UPDATE, wi);
                         evt_push(ue);
-                        LeaveCriticalSection(&g_wins_cs);
                     }
+                    InterlockedIncrement(&g_transition_gen);
+                    LeaveCriticalSection(&g_wins_cs);
                     break;
                 }
                 case WF_CMD_WINDOW_MAXIMIZE: {
                     if (!IsWindow(hwnd)) break;
+                    EnterCriticalSection(&g_wins_cs);
+                    InterlockedIncrement(&g_transition_gen);
+                    bool zoombar = (cmd.flags & WF_CMDF_ZOOM_TASKBAR) != 0;
+                    uint32_t owner = (uint32_t)cmd.a;
+                    bool tb_changed = zoombar
+                        ? taskbar_acquire_fullscreen(hwnd, owner)
+                        : taskbar_release_fullscreen(hwnd, "normal maximize");
                     if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+                    /* The work area changed, so an already-maximized window must be
+                     * restored and re-maximized to pick up the new monitor bounds. */
+                    if (tb_changed && IsZoomed(hwnd)) ShowWindow(hwnd, SW_RESTORE);
                     ShowWindow(hwnd, SW_MAXIMIZE);
-                    logmsg("window maximize hwnd=%p iconic=%d zoomed=%d", (void*)hwnd,
+                    logmsg("window maximize hwnd=%p taskbar=%s taskbar_changed=%d iconic=%d zoomed=%d",
+                           (void*)hwnd, zoombar ? "auto-hide" : "normal", tb_changed ? 1 : 0,
                            (int)(IsIconic(hwnd) != FALSE), (int)(IsZoomed(hwnd) != FALSE));
                     WinInfo wi;
                     if (get_window_info(hwnd, wi)) {
-                        EnterCriticalSection(&g_wins_cs);
                         g_wins[hwnd] = wi;
                         WfEvent ue; fill_event(ue, WF_EVT_WINDOW_UPDATE, wi);
                         evt_push(ue);
-                        LeaveCriticalSection(&g_wins_cs);
                     }
+                    InterlockedIncrement(&g_transition_gen);
+                    LeaveCriticalSection(&g_wins_cs);
                     break;
                 }
                 case WF_CMD_WINDOW_SET_RECT: {
@@ -1545,6 +1786,12 @@ int main(int argc, char** argv) {
                 }
                 default: logmsg("unknown cmd type=%u hwnd=%p", cmd.type, (void*)hwnd); break;
             }
+        }
+        ULONGLONG hb_now = GetTickCount64();
+        static ULONGLONG next_taskbar_check = 0;
+        if (hb_now >= next_taskbar_check) {
+            taskbar_check_client_timeout(hb_now);
+            next_taskbar_check = hb_now + 500;
         }
         Sleep(1);
     }

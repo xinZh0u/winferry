@@ -169,10 +169,10 @@ Windows 的菜单和下拉列表是独立顶层窗口：
   - guest 返回的几何只有与在途目标误差 ≤2px 才算确认，确认后立刻发送最新 pending。
 - guest 帧/几何事件**绝不会**调用 `gtk_window_set_default_size` 回写宿主窗口；这消除了“停下后窗口还在动”的反馈环。
 - 停止 configure 约 110ms 后触发 settle 定时器，做最多 3 次有界的像素对齐（让 guest 客户区 + 边框精确等于 Picture 尺寸），仍不移动宿主窗口。
-- 边框偏移使用 watcher 事件中的稳定 `cx/cy`，不使用 D3D 缩放瞬态帧尺寸，避免尾随修正。
+- 边框偏移使用 watcher 事件中的稳定 DWM 可见帧尺寸 `fw/fh`（相对客户区 `cw/ch` 求差），不使用 D3D 缩放瞬态帧尺寸，避免尾随修正；最大化客户区超出可见帧时也不会算错。
 - Windows 代理在 `SetWindowPos` 成功后立即推送 `WF_EVT_WINDOW_UPDATE`，确认延迟为毫秒级；客户端发送请求约 35ms 最小间隔（约 28Hz），避免高频重设矩形把重应用拖到“未响应”。
 - 帧描述符只用于取像素，不用来改逻辑窗口几何；几何全部以 `WfEvent` 为准，避免 WGC 重建期间纹理尺寸/客户区矩形短暂错位污染确认状态。
-- guest 主动最大化/恢复通过 `WF_EVTF_MAXIMIZED` 调用 `gtk_window_maximize/unmaximize`；最大化时 `wf_update_content_fit()` 在宿主工作区与 guest 可见窗口宽高比接近（差 ≤6%）时用 `FILL` 完全铺满、消除标题栏上方黑边，差异很大才回退 `CONTAIN`；恢复后单次 fit；DWM 的 `Ghost`（未响应替身）窗口直接忽略。
+- guest 主动最大化/恢复通过 `WF_EVTF_MAXIMIZED` 调用 `gtk_window_maximize/unmaximize`；宿主最大化/全屏时客户端向代理申请任务栏租约，代理临时开启 Windows 任务栏自动隐藏使工作区变成整屏（Win10 最大化可见帧因此为 1920x1080 而不是 1920x1040），`wf_update_content_fit()` 仅在宿主分配与 guest 可见帧逐像素一致时用 `FILL`，有偏差时用 `CONTAIN` 保持比例、绝不非等比拉伸；退出最大化/全屏、关闭窗口、客户端退出/失联或代理被终止/重启时都会恢复原任务栏状态；DWM 的 `Ghost`（未响应替身）窗口直接忽略。
 - 输入延迟优化：代理只在焦点事件时抢前台（不再每次按键/点击都 `AttachThreadInput + Sleep(10)`），输入线程批量消费事件并把连续鼠标移动合并为最新位置；客户端窗口销毁时先完成 GTK destroy 再释放 IM/状态，避免 focus-out 回调 use-after-free。
 
 ### 5.7 剪贴板

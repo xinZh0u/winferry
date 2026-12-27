@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <glib-unix.h>
 
 void wf_client_log(const char *fmt, ...) {
     va_list ap;
@@ -49,6 +50,11 @@ gboolean wf_map_remove_u64(GHashTable *map, guint64 key) {
 void wf_app_command(App *app, uint32_t type, guint64 wid,
                     int32_t a, int32_t b, int32_t c, int32_t d) {
     wf_push_cmd(&app->gm, type, wid, a, b, c, d);
+}
+
+void wf_app_command_flags(App *app, uint32_t type, uint32_t flags, guint64 wid,
+                          int32_t a, int32_t b, int32_t c, int32_t d) {
+    wf_push_cmd_flags(&app->gm, type, flags, wid, a, b, c, d);
 }
 
 char *wf_safe_str(const char *buf, gsize cap) {
@@ -156,6 +162,36 @@ static gboolean poll_tick_cb(gpointer data) {
     return G_SOURCE_CONTINUE;
 }
 
+static gboolean quit_signal_cb(gpointer data) {
+    App *app = data;
+    wf_app_command(app, WF_CMD_CLIENT_SHUTDOWN, 0, (int32_t)app->session_id, 0, 0, 0);
+    if (app->gtk_app) g_application_quit(G_APPLICATION(app->gtk_app));
+    return G_SOURCE_REMOVE;
+}
+
+static void discard_stale_rings(App *app) {
+    WfGuestMem *gm = &app->gm;
+    /* A new client may attach to an agent that has been running without a consumer for a
+     * while. Consume/skip the queued events and frame payloads first; HELLO below then
+     * re-emits a fresh current-window snapshot, avoiding replaying old ADD/REMOVE/MAXIMIZED
+     * transitions or showing stale frames from a previous client session. */
+    uint64_t eh = wf_ctl_u64(gm, WF_CTL_EVT_HEAD);
+    wf_ctl_set_u64(gm, WF_CTL_EVT_TAIL, eh);
+    uint64_t fh = wf_ctl_u64(gm, WF_CTL_FRAME_HEAD);
+    uint64_t ft = wf_ctl_u64(gm, WF_CTL_FRAME_TAIL);
+    uint64_t dt = wf_ctl_u64(gm, WF_CTL_DATA_TAIL);
+    uint64_t total = 0;
+    while (ft < fh) {
+        WfFrameDesc d;
+        if (!wf_guest_mem_read(gm, WF_FRAME_OFF + (ft % WF_FRAME_CAP) * WF_FRAME_SIZE, &d, sizeof(d)))
+            break;
+        ft++;
+        total += d.data_len;
+    }
+    wf_ctl_set_u64(gm, WF_CTL_FRAME_TAIL, ft);
+    wf_ctl_set_u64(gm, WF_CTL_DATA_TAIL, dt + total);
+}
+
 static void on_activate(GtkApplication *gtk_app, gpointer data) {
     App *app = data;
     app->gtk_app = gtk_app;
@@ -169,6 +205,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
                                                    GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
     g_object_unref(prov);
+    discard_stale_rings(app);
     wf_app_command(app, WF_CMD_HELLO, 0, 0, 0, 0, 0);
     const char *backend = g_getenv("GDK_BACKEND");
     wf_client_log("winferry-client ready (GTK backend=%s display=%s)",
@@ -224,6 +261,8 @@ int main(int argc, char **argv) {
     app->dialog_retries = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, g_free);
     app->failed = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, NULL);
     app->gm.fd = -1;
+    app->session_id = (uint32_t)getpid() ^ (uint32_t)(g_get_monotonic_time() & 0xffffffffu);
+    if (app->session_id == 0) app->session_id = 1;
 
     if (!connect_agent(app)) {
         fprintf(stderr, "WinFerry agent is not responding. Run: %s/scripts/restart-guest-agent.sh\n",
@@ -233,8 +272,12 @@ int main(int argc, char **argv) {
 
     GtkApplication *gtk_app = gtk_application_new("org.winferry.Client", G_APPLICATION_NON_UNIQUE);
     g_signal_connect(gtk_app, "activate", G_CALLBACK(on_activate), app);
+    g_unix_signal_add(SIGTERM, quit_signal_cb, app);
+    g_unix_signal_add(SIGINT, quit_signal_cb, app);
     char *gargv[] = { argv[0], NULL };
     int rc = g_application_run(G_APPLICATION(gtk_app), 1, gargv);
+    /* Release any taskbar auto-hide lease this client owns on normal/graceful exit. */
+    wf_app_command(app, WF_CMD_CLIENT_SHUTDOWN, 0, (int32_t)app->session_id, 0, 0, 0);
     g_object_unref(gtk_app);
     wf_guest_mem_close(&app->gm);
     return rc;
