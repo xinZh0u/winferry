@@ -27,7 +27,7 @@ extern "C" {
 
 #define WF_PROTO_MAGIC_CTL   "WFCTL001"
 #define WF_PROTO_MAGIC_BUF   "WFBUF001"
-#define WF_PROTO_VERSION     2u
+#define WF_PROTO_VERSION     3u
 #define WF_PAGE_SIZE         4096u
 #define WF_AWE_SIZE_MB       64u
 #define WF_AWE_SIZE_BYTES    (WF_AWE_SIZE_MB * 1024u * 1024u)
@@ -70,6 +70,7 @@ extern "C" {
 #define WF_CTL_CLIP_SEQ      928u
 #define WF_CTL_CLIP_LEN      992u
 #define WF_CTL_CLIP_SOURCE   1056u
+#define WF_CTL_LAUNCH_PATH   1120u /* UTF-8 shortcut/executable path for WF_CMD_LAUNCH_APP */
 
 /* Window event types */
 #define WF_EVT_WINDOW_ADD     1u
@@ -97,6 +98,7 @@ extern "C" {
 #define WF_CMD_WINDOW_MAXIMIZE 9u /* maximize guest window to match host maximized/fullscreen */
 #define WF_CMD_CLIENT_HEARTBEAT 10u /* periodic client liveness for fullscreen/taskbar cleanup */
 #define WF_CMD_CLIENT_SHUTDOWN 11u  /* graceful client exit: release taskbar leases owned by a=session token */
+#define WF_CMD_LAUNCH_APP     12u  /* launch UTF-8 shortcut path stored at WF_CTL_LAUNCH_PATH */
 
 /* WfCommand.flags for window commands */
 #define WF_CMDF_ZOOM_TASKBAR  0x1u /* host window is maximized/fullscreen: temporarily auto-hide Windows taskbar */
@@ -152,7 +154,8 @@ typedef struct WfControl {
     volatile uint64_t clip_seq;    uint8_t _pad_clip_seq[56];
     volatile uint64_t clip_len;    uint8_t _pad_clip_len[56];
     uint32_t clip_source;          uint8_t _pad_clip_source[60];
-    uint8_t  _pad[4096 - 1120];
+    char     launch_path[1024];    /* UTF-8 .lnk path for WF_CMD_LAUNCH_APP (kept until command consumed) */
+    uint8_t  _pad[4096 - 1120 - 1024];
 } WfControl;
 
 typedef struct WfEvent {
@@ -231,6 +234,7 @@ static_assert(offsetof(WfControl, frame_head) == WF_CTL_FRAME_HEAD, "frame_head 
 static_assert(offsetof(WfControl, data_head) == WF_CTL_DATA_HEAD, "data_head offset");
 static_assert(offsetof(WfControl, heartbeat_ms) == WF_CTL_HEARTBEAT_MS, "heartbeat offset");
 static_assert(offsetof(WfControl, session_name) == WF_CTL_SESSION_NAME, "session_name offset");
+static_assert(offsetof(WfControl, launch_path) == WF_CTL_LAUNCH_PATH, "launch_path offset");
 #else
 _Static_assert(sizeof(WfControl) == 4096, "WfControl size");
 _Static_assert(sizeof(WfEvent) == WF_EVT_SIZE, "WfEvent size");

@@ -47,6 +47,7 @@ uint64_t wf_ctl_u64(WfGuestMem *gm, uint32_t off);
 void wf_ctl_set_u64(WfGuestMem *gm, uint32_t off, uint64_t val);
 uint32_t wf_ctl_u32(WfGuestMem *gm, uint32_t off);
 void wf_ctl_set_u32(WfGuestMem *gm, uint32_t off, uint32_t val);
+gboolean wf_ctl_set_launch_path(WfGuestMem *gm, const char *path);
 
 /* Ring operations. */
 gboolean wf_push_cmd(WfGuestMem *gm, uint32_t type, uint64_t window_id,

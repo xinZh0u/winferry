@@ -17,7 +17,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <glib-unix.h>
 
@@ -157,6 +160,106 @@ static gboolean connect_agent(App *app) {
     return FALSE;
 }
 
+/* ---------------- local control-center IPC ---------------- */
+
+static int g_ipc_fd = -1;
+static guint g_ipc_watch = 0;
+
+static gboolean on_client_ipc(GIOChannel *channel, GIOCondition cond, gpointer data) {
+    (void)cond;
+    App *app = data;
+    int lfd = g_io_channel_unix_get_fd(channel);
+    for (;;) {
+        int cfd = accept(lfd, NULL, NULL);
+        if (cfd < 0) break;
+        struct timeval tv = { 1, 0 };
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        char buf[2048];
+        size_t used = 0;
+        char *nl = NULL;
+        while (used + 1 < sizeof(buf)) {
+            ssize_t n = recv(cfd, buf + used, sizeof(buf) - 1 - used, 0);
+            if (n <= 0) break;
+            used += (size_t)n;
+            buf[used] = 0;
+            nl = strchr(buf, '\n');
+            if (nl) break;
+        }
+        const char *resp = "ERR\n";
+        if (nl) {
+            *nl = 0;
+            if (used && buf[used - 1] == '\r') buf[used - 1] = 0;
+            if (!strncmp(buf, "LAUNCH ", 7) && buf[7]) {
+                if (wf_ctl_set_launch_path(&app->gm, buf + 7)) {
+                    wf_app_command(app, WF_CMD_LAUNCH_APP, 0, 0, 0, 0, 0);
+                    wf_client_log("IPC launch request: %s", buf + 7);
+                    resp = "OK\n";
+                }
+            }
+        }
+        (void)!send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+        close(cfd);
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+static void cleanup_client_ipc(void);
+
+static void setup_client_ipc(App *app) {
+    cleanup_client_ipc();
+    char *path = wf_client_socket_path();
+    unlink(path);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    if (fd < 0 || strlen(path) >= sizeof(sa.sun_path)) {
+        wf_client_log("client IPC socket setup failed: %s", fd < 0 ? g_strerror(errno) : "path too long");
+        if (fd >= 0) close(fd);
+        g_free(path);
+        return;
+    }
+    strcpy(sa.sun_path, path);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        wf_client_log("client IPC bind %s failed: %s", path, g_strerror(errno));
+        close(fd);
+        g_free(path);
+        return;
+    }
+    chmod(path, 0600);
+    if (listen(fd, 8) != 0) {
+        wf_client_log("client IPC listen %s failed: %s", path, g_strerror(errno));
+        close(fd);
+        unlink(path);
+        g_free(path);
+        return;
+    }
+    g_ipc_fd = fd;
+    GIOChannel *ch = g_io_channel_unix_new(fd);
+    g_io_channel_set_encoding(ch, NULL, NULL);
+    g_io_channel_set_buffered(ch, FALSE);
+    g_io_channel_set_close_on_unref(ch, FALSE);
+    g_ipc_watch = g_io_add_watch(ch, G_IO_IN | G_IO_HUP | G_IO_ERR, on_client_ipc, app);
+    g_io_channel_unref(ch);
+    wf_client_log("client IPC ready at %s", path);
+    g_free(path);
+}
+
+static void cleanup_client_ipc(void) {
+    if (g_ipc_watch) {
+        g_source_remove(g_ipc_watch);
+        g_ipc_watch = 0;
+    }
+    if (g_ipc_fd >= 0) {
+        close(g_ipc_fd);
+        g_ipc_fd = -1;
+    }
+    char *path = wf_client_socket_path();
+    unlink(path);
+    g_free(path);
+}
+
 /* ---------------- GTK application ---------------- */
 
 static gboolean poll_tick_cb(gpointer data) {
@@ -210,6 +313,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
     g_object_unref(prov);
     discard_stale_rings(app);
     wf_app_command(app, WF_CMD_HELLO, 0, 0, 0, 0, 0);
+    setup_client_ipc(app);
     const char *backend = g_getenv("GDK_BACKEND");
     wf_client_log("winferry-client ready (GTK backend=%s display=%s)",
                   backend ? backend : "default", display ? gdk_display_get_name(display) : "none");
@@ -316,6 +420,7 @@ int main(int argc, char **argv) {
     int rc = g_application_run(G_APPLICATION(gtk_app), 1, gargv);
     /* Release any taskbar auto-hide lease this client owns on normal/graceful exit. */
     wf_app_command(app, WF_CMD_CLIENT_SHUTDOWN, 0, (int32_t)app->session_id, 0, 0, 0);
+    cleanup_client_ipc();
     g_object_unref(gtk_app);
     wf_guest_mem_close(&app->gm);
     return rc;

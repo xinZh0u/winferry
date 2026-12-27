@@ -28,6 +28,14 @@ this repository contains the current implementation only.
   WGC frame pool that is never recreated for ordinary resizes; maximized windows and menu
   popups use single-window `PrintWindow` so no screen-wide capture or cross-window duplication
   occurs.
+- **Fast application launch**: the control center sends a launch request over the client's
+  local Unix socket (`~/.local/state/winferry-appcenter/client.sock`) and the guest agent
+  executes `ShellExecuteExW` directly in its interactive admin session, avoiding the slow
+  QGA → Session-0 PowerShell → scheduled-task round trip; the client is started first so the
+  launch socket is ready.
+- **Non-blocking app identity/icons**: metadata/icons are generated asynchronously on the
+  agent (in `C:\Windows\Temp\winferry-apps`, not the slow D: FUSE share) and fetched on a
+  client worker thread after the window is already presented.
 - **Unified control center**:
   - **Apps**: enumerates machine-wide and all-user Windows Start Menu shortcuts plus curated
     built-in Windows applications (PowerShell, Command Prompt, Control Panel, Device Manager,

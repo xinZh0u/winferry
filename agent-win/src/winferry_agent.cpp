@@ -49,6 +49,8 @@
 #include <cwchar>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -79,6 +81,7 @@ static const IID IID_IGraphicsCaptureSession5X =
     {0x67c0ea62, 0x1f85, 0x5061, {0x92, 0x5a, 0x23, 0x9b, 0xe0, 0xac, 0x09, 0xcb}};
 
 static const wchar_t* kRunDir = L"D:\\winferry\\run";
+static const wchar_t* kAppsDir = L"C:\\Windows\\Temp\\winferry-apps";
 static const wchar_t* kLogDir = L"D:\\winferry\\logs";
 static const wchar_t* kPfnFile = L"C:\\Windows\\Temp\\winferry-shm.txt";
 static const wchar_t* kLogFile = L"D:\\winferry\\logs\\agent.log";
@@ -939,6 +942,17 @@ static void capture_thread(HWND hwnd, std::shared_ptr<CaptureTask> task) {
         capture_done(hwnd, task.get());
         return;
     }
+    {
+        wchar_t cls[128] = {0};
+        GetClassNameW(hwnd, cls, 128);
+        if (!wcscmp(cls, L"ConsoleWindowClass") || !wcscmp(cls, L"#32768") ||
+            !_wcsicmp(cls, L"ComboLBox")) {
+            /* WGC CreateForWindow rejects these classes; skip D3D device setup entirely. */
+            capture_gdi_fallback(hwnd, task);
+            capture_done(hwnd, task.get());
+            return;
+        }
+    }
     HRESULT hr = S_OK;
     ID3D11Device* d3d = nullptr; ID3D11DeviceContext* ctx = nullptr; D3D_FEATURE_LEVEL fl{};
     UINT cflags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
@@ -1222,7 +1236,9 @@ static BOOL CALLBACK enum_windows_cb(HWND hwnd, LPARAM lp) {
 // Writes D:\winferry\run\apps\<pid>.meta (UTF-8 name/id) and <pid>.icon (raw 32-bit BGRA with a tiny
 // header). The Linux client reads them via QGA and creates a matching .desktop file + icon so the
 // GNOME/Wayland taskbar shows the Windows application's own name and icon (per xdg_toplevel app_id).
-static std::map<DWORD, bool> g_app_files_done;
+static std::mutex g_app_files_mu;
+static std::set<DWORD> g_app_files_done;
+static std::set<DWORD> g_app_files_pending;
 
 static std::wstring app_exe_path(DWORD pid) {
     HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -1344,8 +1360,6 @@ static bool write_icon_file(const std::wstring& exe, const std::wstring& out_pat
 
 static void ensure_app_files(DWORD pid) {
     if (!pid) return;
-    if (g_app_files_done.count(pid)) return;
-    g_app_files_done[pid] = true;
     std::wstring exe = app_exe_path(pid);
     if (exe.empty()) return;
     std::wstring stem = path_stem(exe);
@@ -1360,15 +1374,34 @@ static void ensure_app_files(DWORD pid) {
     while (!id.empty() && id.back() == '-') id.pop_back();
     if (id == "winferry-") id += "app";
     for (char& c : disp_u) if ((unsigned char)c < 0x20) c = ' ';
-    ensure_dir(L"D:\\winferry\\run\\apps");
+    ensure_dir(kAppsDir);
     wchar_t meta_path[512], icon_path[512];
-    swprintf(meta_path, 512, L"D:\\winferry\\run\\apps\\%lu.meta", (unsigned long)pid);
-    swprintf(icon_path, 512, L"D:\\winferry\\run\\apps\\%lu.icon", (unsigned long)pid);
+    swprintf(meta_path, 512, L"%ls\\%lu.meta", kAppsDir, (unsigned long)pid);
+    swprintf(icon_path, 512, L"%ls\\%lu.icon", kAppsDir, (unsigned long)pid);
     std::string meta = "name=" + disp_u + "\nid=" + id + "\n";
-    write_file_atomic(meta_path, meta.data(), meta.size());
+    /* Write the icon first, metadata last: the metadata file's appearance is the client's
+     * signal that both files are ready to read asynchronously. */
     bool icon_ok = write_icon_file(exe, icon_path);
+    write_file_atomic(meta_path, meta.data(), meta.size());
     logmsg("app identity pid=%lu exe=%s name=%s id=%s icon=%d", (unsigned long)pid,
            stem_u.c_str(), disp_u.c_str(), id.c_str(), icon_ok ? 1 : 0);
+}
+
+// Run shortcut/version/icon extraction off the window-watcher thread so a slow executable on
+// a network/FUSE drive cannot delay WINDOW_ADD for this or any other window.
+static void schedule_app_files(DWORD pid) {
+    if (!pid) return;
+    {
+        std::lock_guard<std::mutex> lk(g_app_files_mu);
+        if (g_app_files_done.count(pid) || g_app_files_pending.count(pid)) return;
+        g_app_files_pending.insert(pid);
+    }
+    std::thread([pid]() {
+        ensure_app_files(pid);
+        std::lock_guard<std::mutex> lk(g_app_files_mu);
+        g_app_files_pending.erase(pid);
+        g_app_files_done.insert(pid);
+    }).detach();
 }
 
 static void watcher_thread() {
@@ -1408,7 +1441,7 @@ static void watcher_thread() {
             auto it = g_wins.find(w.hwnd);
             if (it == g_wins.end()) {
                 if (w.flags & WF_EVTF_MINIMIZED) continue; // don't create host windows for initially minimized apps
-                ensure_app_files(w.pid);
+                schedule_app_files(w.pid);
                 g_wins[w.hwnd] = w;
                 WfEvent e; fill_event(e, WF_EVT_WINDOW_ADD, w);
                 evt_push(e);
@@ -1580,6 +1613,25 @@ static void clipboard_thread() {
 
 static bool collect_my_windows_original(HWND hwnd) { (void)hwnd; return false; }
 
+static void launch_shortcut_async(const std::string& path_utf8) {
+    std::wstring path = utf8_to_wide(path_utf8);
+    if (path.empty()) return;
+    std::thread([path, path_utf8]() {
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        SHELLEXECUTEINFOW sei{};
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_FLAG_NO_UI;
+        sei.lpVerb = L"open";
+        sei.lpFile = path.c_str();
+        sei.nShow = SW_SHOWNORMAL;
+        BOOL ok = ShellExecuteExW(&sei);
+        DWORD err = ok ? 0 : GetLastError();
+        logmsg("launch shortcut path=%s ok=%d err=%lu", path_utf8.c_str(), ok ? 1 : 0, (unsigned long)err);
+        if (sei.hProcess) CloseHandle(sei.hProcess);
+        CoUninitialize();
+    }).detach();
+}
+
 int main(int argc, char** argv) {
     if (argc >= 3 && strcmp(argv[1], "--taskbar-watchdog") == 0)
         return run_taskbar_watchdog(strtoul(argv[2], nullptr, 10));
@@ -1589,7 +1641,7 @@ int main(int argc, char** argv) {
     InitializeCriticalSection(&g_caps_cs);
     ensure_dir(L"D:\\winferry");
     ensure_dir(kRunDir);
-    ensure_dir(L"D:\\winferry\\run\\apps");
+    ensure_dir(kAppsDir);
     ensure_dir(kLogDir);
     g_log_file = _wfopen(kLogFile, L"ab");
     if (HWND cw = GetConsoleWindow()) ShowWindow(cw, SW_HIDE);
@@ -1682,6 +1734,17 @@ int main(int argc, char** argv) {
                 case WF_CMD_CLIENT_SHUTDOWN:
                     taskbar_release_session((uint32_t)cmd.a);
                     break;
+                case WF_CMD_LAUNCH_APP: {
+                    char raw[1024];
+                    memcpy(raw, g_ctl->launch_path, sizeof(raw));
+                    raw[sizeof(raw) - 1] = 0;
+                    std::string path(raw);
+                    if (!path.empty()) {
+                        logmsg("launch request path=%s", path.c_str());
+                        launch_shortcut_async(path);
+                    }
+                    break;
+                }
                 case WF_CMD_WINDOW_CLOSE: {
                     taskbar_release_fullscreen(hwnd, "window close");
                     if (IsWindow(hwnd)) PostMessageW(hwnd, WM_CLOSE, 0, 0);

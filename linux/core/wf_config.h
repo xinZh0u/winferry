@@ -29,6 +29,7 @@ char *wf_match_file_path(void);   /* ~/.config/winferry-appcenter/match_terms.tx
 char *wf_state_dir(void);         /* ~/.local/state/winferry-appcenter */
 char *wf_client_pid_path(void);
 char *wf_client_log_path(void);
+char *wf_client_socket_path(void); /* Unix IPC socket for control-center launch requests */
 void wf_settings_defaults(WfSettings *s);
 void wf_settings_load(WfSettings *s);
 gboolean wf_settings_save(const WfSettings *s);

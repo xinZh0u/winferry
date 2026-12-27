@@ -311,6 +311,16 @@ void wf_ctl_set_u32(WfGuestMem *gm, uint32_t off, uint32_t val) {
     if (addr + 4 <= gm->size) memcpy(gm->mm + addr, &val, 4);
 }
 
+gboolean wf_ctl_set_launch_path(WfGuestMem *gm, const char *path) {
+    if (!gm || !path) return FALSE;
+    size_t n = strlen(path);
+    if (n == 0 || n >= 1024) return FALSE;
+    uint8_t buf[1024];
+    memset(buf, 0, sizeof(buf));
+    memcpy(buf, path, n);
+    return wf_guest_mem_write(gm, WF_CTL_LAUNCH_PATH, buf, sizeof(buf));
+}
+
 gboolean wf_push_cmd_flags(WfGuestMem *gm, uint32_t type, uint32_t flags,
                            uint64_t window_id, int32_t a, int32_t b, int32_t c, int32_t d) {
     uint64_t head = wf_ctl_u64(gm, WF_CTL_CMD_HEAD);

@@ -118,6 +118,7 @@ gboolean control_is_managed_client_running(Control *c, char **out_cmdline);
 GtkWidget *control_apps_page_new(Control *c);
 void control_apps_refresh(Control *c);
 gboolean control_launch_windows_shortcut(const char *domain, const char *lnk,
+                                         gboolean prefer_agent_client,
                                          char **window_title, char **error);
 void control_add_app_match_terms(Control *c, const char *name, const char *lnk,
                                  const char *target, const char *title);

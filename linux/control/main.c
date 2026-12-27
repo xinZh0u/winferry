@@ -375,21 +375,30 @@ static int hotkey_launch_headless(void) {
     }
     char *title = NULL, *err = NULL;
     const char *domain = s.domain && *s.domain ? s.domain : "win10-phys";
-    gboolean ok = control_launch_windows_shortcut(domain, s.hotkey_app_lnk, &title, &err);
+    Control tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.settings = s;
+    gboolean prefer_client = FALSE;
+    if (s.use_winferry) {
+        prefer_client = control_ensure_client_running(&tmp);
+        control_add_app_match_terms(&tmp, s.hotkey_app_name ? s.hotkey_app_name : "",
+                                    s.hotkey_app_lnk,
+                                    s.hotkey_app_target ? s.hotkey_app_target : "", NULL);
+    }
+    gboolean ok = control_launch_windows_shortcut(domain, s.hotkey_app_lnk, prefer_client,
+                                                  &title, &err);
     if (!ok) {
         fprintf(stderr, "WinFerry hotkey launch failed: %s\n", err ? err : "unknown error");
         g_free(title); g_free(err);
         wf_settings_clear(&s);
         return 1;
     }
-    Control tmp;
-    memset(&tmp, 0, sizeof(tmp));
-    tmp.settings = s;
-    control_add_app_match_terms(&tmp, s.hotkey_app_name ? s.hotkey_app_name : "",
-                                s.hotkey_app_lnk,
-                                s.hotkey_app_target ? s.hotkey_app_target : "",
-                                title ? title : "");
-    if (s.use_winferry && !control_ensure_client_running(&tmp)) ok = FALSE;
+    if (title && *title)
+        control_add_app_match_terms(&tmp, s.hotkey_app_name ? s.hotkey_app_name : "",
+                                    s.hotkey_app_lnk,
+                                    s.hotkey_app_target ? s.hotkey_app_target : "",
+                                    title);
+    if (s.use_winferry && !prefer_client && !control_ensure_client_running(&tmp)) ok = FALSE;
     g_free(title); g_free(err);
     wf_settings_clear(&s);
     return ok ? 0 : 1;
@@ -812,6 +821,8 @@ static void on_activate(GtkApplication *app, gpointer data) {
     gtk_widget_add_controller(GTK_WIDGET(c->window), hotkey_keys);
     hotkey_apply_gnome(c, FALSE);
     gtk_window_present(c->window);
+    if (c->settings.use_winferry && !control_ensure_client_running(c))
+        control_append_log(c, "启动 WinFerry 转发客户端失败");
     g_timeout_add(180, initial_refresh_cb, c);
 }
 

@@ -45,6 +45,13 @@ char *wf_client_log_path(void) {
     return p;
 }
 
+char *wf_client_socket_path(void) {
+    char *d = wf_state_dir();
+    char *p = g_build_filename(d, "client.sock", NULL);
+    g_free(d);
+    return p;
+}
+
 void wf_settings_defaults(WfSettings *s) {
     memset(s, 0, sizeof(*s));
     s->domain = g_strdup("win10-phys");

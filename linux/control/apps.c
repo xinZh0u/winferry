@@ -10,7 +10,12 @@
 #include "control.h"
 #include "scripts_generated.h"
 
+#include <errno.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 static void app_info_free(gpointer p) {
     AppInfo *a = p;
@@ -266,8 +271,86 @@ static void add_match_terms(Control *c, GPtrArray *new_terms) {
  * wrapped in a temporary scheduled task because QGA commands run in Session 0 and cannot create
  * desktop windows; the outer helper polls for the first new foreground window and returns its
  * title/class/pid. */
+/* Fast path: ask the already-running forwarding client to submit the shortcut launch on the
+ * agent's shared-memory command ring (the agent runs in the interactive admin session and
+ * calls ShellExecuteExW directly). No QGA, Session-0 PowerShell or scheduled task involved. */
+static gboolean launch_via_client_socket(const char *lnk, char **error, int *err_out) {
+    char *sock_path = wf_client_socket_path();
+    int fd = -1;
+    if (strlen(sock_path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
+        g_free(sock_path);
+        if (error) *error = g_strdup("client IPC socket path too long");
+        return FALSE;
+    }
+    for (int attempt = 0; attempt < 120; attempt++) {
+        fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) break;
+        struct sockaddr_un sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sun_family = AF_UNIX;
+        strcpy(sa.sun_path, sock_path);
+        if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0) break;
+        int e = errno;
+        close(fd);
+        fd = -1;
+        if (e != ENOENT && e != ECONNREFUSED) {
+            /* Socket exists but refuses connection: wait briefly for the client to finish bind. */
+        }
+        g_usleep(25 * 1000);
+    }
+    g_free(sock_path);
+    if (fd < 0) {
+        if (error) *error = g_strdup("forwarding client IPC socket not ready");
+        if (err_out) *err_out = 0;
+        return FALSE;
+    }
+    if (err_out) *err_out = 1;
+    struct timeval tv = { 2, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    char *line = g_strdup_printf("LAUNCH %s\n", lnk);
+    size_t len = strlen(line), off = 0;
+    gboolean sent = TRUE;
+    while (off < len) {
+        ssize_t n = send(fd, line + off, len - off, MSG_NOSIGNAL);
+        if (n <= 0) { sent = FALSE; break; }
+        off += (size_t)n;
+    }
+    g_free(line);
+    char resp[32] = {0};
+    ssize_t rn = sent ? recv(fd, resp, sizeof(resp) - 1, 0) : -1;
+    close(fd);
+    if (rn > 0 && g_str_has_prefix(resp, "OK")) {
+        if (error) *error = NULL;
+        return TRUE;
+    }
+    if (error) *error = g_strdup("forwarding client rejected launch request");
+    if (err_out) *err_out = 0;
+    return FALSE;
+}
+
 gboolean control_launch_windows_shortcut(const char *domain, const char *lnk,
+                                         gboolean prefer_agent_client,
                                          char **window_title, char **error) {
+    if (window_title) *window_title = NULL;
+    if (error) *error = NULL;
+    int used_client = 0;
+    if (prefer_agent_client) {
+        char *cerr = NULL;
+        if (launch_via_client_socket(lnk, &cerr, &used_client)) {
+            return TRUE;
+        }
+        if (used_client) {
+            /* The client accepted the socket connection but rejected the request; report
+             * that instead of falling back to the slow QGA/scheduled-task path. */
+            if (error) *error = cerr ? cerr : g_strdup("客户端拒绝启动请求");
+            else g_free(cerr);
+            return FALSE;
+        }
+        g_free(cerr);
+        /* Socket never became ready (for example the client is still starting): fall back
+         * to the legacy QGA/scheduled-task launcher so the application still starts. */
+    }
     char *lnk64 = base64_utf8(lnk);
     char *inner = replace_first(WF_PS_LAUNCH_INNER, "%1", lnk64);
     g_free(lnk64);
@@ -312,6 +395,7 @@ typedef struct {
     char *lnk;
     char *target;
     char *domain;
+    gboolean prefer_client;
     gboolean ok;
     char *title;
     char *error;
@@ -321,7 +405,7 @@ static gboolean launch_done_idle(gpointer data);
 
 static gpointer launch_worker(gpointer data) {
     LaunchJob *job = data;
-    job->ok = control_launch_windows_shortcut(job->domain, job->lnk, &job->title, &job->error);
+    job->ok = control_launch_windows_shortcut(job->domain, job->lnk, job->prefer_client, &job->title, &job->error);
     g_idle_add(launch_done_idle, job);
     return NULL;
 }
@@ -413,7 +497,8 @@ static gboolean launch_done_idle(gpointer data) {
         return G_SOURCE_REMOVE;
     }
 
-    control_add_app_match_terms(c, job->name, job->lnk, job->target, job->title);
+    if (job->title && *job->title)
+        control_add_app_match_terms(c, job->name, job->lnk, job->target, job->title);
 
     if (c->settings.use_winferry) {
         if (!control_ensure_client_running(c)) {
@@ -450,12 +535,20 @@ static void launch_selected(Control *c) {
     if (c->app_launch_btn) gtk_widget_set_sensitive(c->app_launch_btn, FALSE);
     if (c->app_refresh_btn) gtk_widget_set_sensitive(c->app_refresh_btn, FALSE);
 
+    gboolean prefer_client = FALSE;
+    if (c->settings.use_winferry) {
+        /* Ensure the client is up before launching so the fast IPC launch path is ready and
+         * match terms are written before the new window is detected by the client. */
+        prefer_client = control_ensure_client_running(c);
+        control_add_app_match_terms(c, a->name, a->lnk, a->target, NULL);
+    }
     LaunchJob *job = g_new0(LaunchJob, 1);
     job->c = c;
     job->name = g_strdup(a->name);
     job->lnk = g_strdup(a->lnk);
     job->target = g_strdup(a->target);
     job->domain = g_strdup(c->settings.domain ? c->settings.domain : "win10-phys");
+    job->prefer_client = prefer_client;
     GThread *th = g_thread_new("winferry-launch", launch_worker, job);
     g_thread_unref(th);
 }

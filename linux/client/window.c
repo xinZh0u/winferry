@@ -256,49 +256,93 @@ typedef struct {
     char *name;
 } AppIdentity;
 
-static GHashTable *g_app_identities = NULL; /* pid -> AppIdentity* */
+static GHashTable *g_app_identities = NULL; /* pid -> AppIdentity* (main thread only) */
 static GHashTable *g_app_assets_done = NULL; /* app_id -> GINT_TO_POINTER(1) */
+static GHashTable *g_app_identity_pending = NULL; /* pid -> GINT_TO_POINTER(1) */
 
-static AppIdentity *load_app_identity(const App *app, guint32 pid) {
-    if (!g_app_identities) g_app_identities = g_hash_table_new(g_direct_hash, g_direct_equal);
-    if (!g_app_assets_done) g_app_assets_done = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-    AppIdentity *cached = g_hash_table_lookup(g_app_identities, GUINT_TO_POINTER(pid));
-    if (cached) return cached;
-    AppIdentity *id = g_new0(AppIdentity, 1);
-    g_hash_table_insert(g_app_identities, GUINT_TO_POINTER(pid), id);
-    const char *domain = app->settings.domain ? app->settings.domain : "win10-phys";
-    char *meta_path = g_strdup_printf("D:/winferry/run/apps/%u.meta", pid);
-    char *data = NULL; gsize len = 0; char *err = NULL;
-    if (wf_qga_read_guest_file(domain, meta_path, &data, &len, &err)) {
-        char *text = g_strndup(data, len);
-        char **lines = g_strsplit(text, "\n", -1);
-        for (int i = 0; lines[i]; i++) {
-            char *line = g_strstrip(lines[i]);
-            if (g_str_has_prefix(line, "name=")) { g_free(id->name); id->name = g_strdup(line + 5); }
-            else if (g_str_has_prefix(line, "id=")) {
-                g_free(id->app_id);
-                id->app_id = g_strdup(line + 3);
-                for (char *p = id->app_id; *p; p++) {
-                    if (!g_ascii_isalnum(*p) && *p != '-' && *p != '_' && *p != '.') *p = '-';
-                }
+typedef struct {
+    App *app;
+    char *domain;
+    guint32 pid;
+    char *meta;
+    gsize meta_len;
+    char *icon;
+    gsize icon_len;
+} IdentityFetch;
+
+static void set_window_wayland_app_id(WinState *st, const char *app_id) {
+    if (!st || !st->window || !app_id || !*app_id) return;
+    GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(st->window));
+    if (!surface) return;
+    GdkDisplay *display = gdk_surface_get_display(surface);
+    if (display && GDK_IS_WAYLAND_DISPLAY(display) && GDK_IS_TOPLEVEL(surface))
+        gdk_wayland_toplevel_set_application_id(GDK_TOPLEVEL(surface), app_id);
+}
+
+static void apply_identity_to_window(WinState *st, const AppIdentity *id) {
+    if (!st || !st->window || !id || !id->app_id || !*id->app_id) return;
+    gtk_window_set_icon_name(GTK_WINDOW(st->window), id->app_id);
+    set_window_wayland_app_id(st, id->app_id);
+}
+
+static void apply_identity_to_pid_windows(App *app, guint32 pid, const AppIdentity *id) {
+    GHashTableIter it;
+    gpointer k, v;
+    g_hash_table_iter_init(&it, app->windows);
+    while (g_hash_table_iter_next(&it, &k, &v)) {
+        WinState *st = v;
+        if (st->ev.pid == pid) apply_identity_to_window(st, id);
+    }
+}
+
+static void parse_identity_meta(AppIdentity *id, const char *data, gsize len) {
+    if (!id || !data) return;
+    char *text = g_strndup(data, len);
+    char **lines = g_strsplit(text, "\n", -1);
+    for (int i = 0; lines[i]; i++) {
+        char *line = g_strstrip(lines[i]);
+        if (g_str_has_prefix(line, "name=")) { g_free(id->name); id->name = g_strdup(line + 5); }
+        else if (g_str_has_prefix(line, "id=")) {
+            g_free(id->app_id);
+            id->app_id = g_strdup(line + 3);
+            for (char *q = id->app_id; *q; q++) {
+                if (!g_ascii_isalnum(*q) && *q != '-' && *q != '_' && *q != '.') *q = '-';
             }
         }
-        g_strfreev(lines);
-        g_free(text);
     }
-    g_free(meta_path); g_free(data); g_free(err);
-    data = NULL; len = 0; err = NULL;
-    if (!id->app_id || !*id->app_id) return id;
-    if (g_hash_table_contains(g_app_assets_done, id->app_id)) return id;
+    g_strfreev(lines);
+    g_free(text);
+}
 
-    char *icon_guest = g_strdup_printf("D:/winferry/run/apps/%u.icon", pid);
-    gboolean have_icon = FALSE;
-    if (wf_qga_read_guest_file(domain, icon_guest, &data, &len, &err)) {
-        if (len >= 16 && memcmp(data, "WFICON1", 7) == 0) {
+static gboolean identity_fetch_done(gpointer data) {
+    IdentityFetch *job = data;
+    App *app = job->app;
+    if (!g_app_identities) g_app_identities = g_hash_table_new(NULL, NULL);
+    if (!g_app_assets_done) g_app_assets_done = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    AppIdentity *id = g_hash_table_lookup(g_app_identities, GUINT_TO_POINTER(job->pid));
+    if (!id) {
+        id = g_new0(AppIdentity, 1);
+        g_hash_table_insert(g_app_identities, GUINT_TO_POINTER(job->pid), id);
+    }
+    if (job->meta && job->meta_len) parse_identity_meta(id, job->meta, job->meta_len);
+    if (!id->app_id || !*id->app_id) {
+        /* Agent metadata was not ready yet; drop the placeholder so a later window can retry. */
+        g_hash_table_remove(g_app_identities, GUINT_TO_POINTER(job->pid));
+        g_hash_table_remove(g_app_identity_pending, GUINT_TO_POINTER(job->pid));
+        g_free(job->meta); g_free(job->icon); g_free(job->domain);
+        g_free(job);
+        return G_SOURCE_REMOVE;
+    }
+
+    gboolean wrote_assets = FALSE;
+    if (!g_hash_table_contains(g_app_assets_done, id->app_id)) {
+        gboolean have_icon = FALSE;
+        if (job->icon && job->icon_len >= 16 && memcmp(job->icon, "WFICON1", 7) == 0) {
             guint32 w = 0, h = 0;
-            memcpy(&w, data + 8, 4); memcpy(&h, data + 12, 4);
-            if (w > 0 && h > 0 && w <= 512 && h <= 512 && len == 16 + (gsize)w * h * 4) {
-                GBytes *gb = g_bytes_new(data + 16, (gsize)w * h * 4);
+            memcpy(&w, job->icon + 8, 4); memcpy(&h, job->icon + 12, 4);
+            if (w > 0 && h > 0 && w <= 512 && h <= 512 &&
+                job->icon_len == 16 + (gsize)w * h * 4) {
+                GBytes *gb = g_bytes_new(job->icon + 16, (gsize)w * h * 4);
                 GdkTexture *tex = gdk_memory_texture_new(w, h, GDK_MEMORY_B8G8R8A8, gb, (int)(w * 4));
                 g_bytes_unref(gb);
                 if (tex) {
@@ -308,7 +352,6 @@ static AppIdentity *load_app_identity(const App *app, guint32 pid) {
                     g_mkdir_with_parents(icon_dir, 0755);
                     char *icon_png = g_strdup_printf("%s/%s.png", icon_dir, id->app_id);
                     if (w != 64 || h != 64) {
-                        /* Keep desktop Icon path flat: save at 64x64 dir regardless of source size. */
                         char *flat_dir = g_build_filename(g_get_user_data_dir(), "icons", "hicolor", "64x64", "apps", NULL);
                         g_mkdir_with_parents(flat_dir, 0755);
                         g_free(icon_png);
@@ -321,52 +364,97 @@ static AppIdentity *load_app_identity(const App *app, guint32 pid) {
                 }
             }
         }
+        char *apps_dir = g_build_filename(g_get_user_data_dir(), "applications", NULL);
+        g_mkdir_with_parents(apps_dir, 0755);
+        char *desk_path = g_strdup_printf("%s/%s.desktop", apps_dir, id->app_id);
+        char *icon_path = g_strdup_printf("%s/icons/hicolor/64x64/apps/%s.png",
+                                          g_get_user_data_dir(), id->app_id);
+        GKeyFile *kf = g_key_file_new();
+        g_key_file_set_string(kf, "Desktop Entry", "Type", "Application");
+        g_key_file_set_string(kf, "Desktop Entry", "Name", (id->name && *id->name) ? id->name : id->app_id);
+        g_key_file_set_string(kf, "Desktop Entry", "Comment", "WinFerry forwarded Windows application");
+        g_key_file_set_string(kf, "Desktop Entry", "Exec", "winferry-client");
+        g_key_file_set_string(kf, "Desktop Entry", "Icon", have_icon ? icon_path : "application-x-executable");
+        g_key_file_set_boolean(kf, "Desktop Entry", "Terminal", FALSE);
+        g_key_file_set_boolean(kf, "Desktop Entry", "NoDisplay", TRUE);
+        g_key_file_set_boolean(kf, "Desktop Entry", "StartupNotify", FALSE);
+        GError *kerr = NULL;
+        if (!g_key_file_save_to_file(kf, desk_path, &kerr)) {
+            wf_client_log("desktop entry write failed %s: %s", desk_path, kerr ? kerr->message : "?");
+            g_clear_error(&kerr);
+        }
+        g_key_file_unref(kf);
+        g_hash_table_insert(g_app_assets_done, g_strdup(id->app_id), GINT_TO_POINTER(1));
+        wf_client_log("app identity pid=%u id=%s name=%s icon=%d", job->pid, id->app_id,
+                      id->name ? id->name : "", have_icon ? 1 : 0);
+        g_free(desk_path); g_free(icon_path); g_free(apps_dir);
+        wrote_assets = TRUE;
     }
-    g_free(icon_guest); g_free(data); g_free(err);
-
-    char *apps_dir = g_build_filename(g_get_user_data_dir(), "applications", NULL);
-    g_mkdir_with_parents(apps_dir, 0755);
-    char *desk_path = g_strdup_printf("%s/%s.desktop", apps_dir, id->app_id);
-    char *icon_path = g_strdup_printf("%s/icons/hicolor/64x64/apps/%s.png",
-                                      g_get_user_data_dir(), id->app_id);
-    GKeyFile *kf = g_key_file_new();
-    g_key_file_set_string(kf, "Desktop Entry", "Type", "Application");
-    g_key_file_set_string(kf, "Desktop Entry", "Name", (id->name && *id->name) ? id->name : id->app_id);
-    g_key_file_set_string(kf, "Desktop Entry", "Comment", "WinFerry forwarded Windows application");
-    g_key_file_set_string(kf, "Desktop Entry", "Exec", "winferry-client");
-    g_key_file_set_string(kf, "Desktop Entry", "Icon", have_icon ? icon_path : "application-x-executable");
-    g_key_file_set_boolean(kf, "Desktop Entry", "Terminal", FALSE);
-    g_key_file_set_boolean(kf, "Desktop Entry", "NoDisplay", TRUE);
-    g_key_file_set_boolean(kf, "Desktop Entry", "StartupNotify", FALSE);
-    GError *kerr = NULL;
-    if (!g_key_file_save_to_file(kf, desk_path, &kerr)) {
-        wf_client_log("desktop entry write failed %s: %s", desk_path, kerr ? kerr->message : "?");
-        g_clear_error(&kerr);
-    }
-    g_key_file_unref(kf);
-    g_hash_table_insert(g_app_assets_done, g_strdup(id->app_id), GINT_TO_POINTER(1));
-    wf_client_log("app identity pid=%u id=%s name=%s icon=%d", pid, id->app_id,
-                  id->name ? id->name : "", have_icon ? 1 : 0);
-    g_free(desk_path); g_free(icon_path); g_free(apps_dir);
-    return id;
+    (void)wrote_assets;
+    g_hash_table_remove(g_app_identity_pending, GUINT_TO_POINTER(job->pid));
+    apply_identity_to_pid_windows(app, job->pid, id);
+    g_free(job->meta); g_free(job->icon); g_free(job->domain);
+    g_free(job);
+    return G_SOURCE_REMOVE;
 }
 
-static void set_window_wayland_app_id(WinState *st, const char *app_id) {
-    if (!st || !st->window || !app_id || !*app_id) return;
-    GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(st->window));
-    if (!surface) return;
-    GdkDisplay *display = gdk_surface_get_display(surface);
-    if (display && GDK_IS_WAYLAND_DISPLAY(display) && GDK_IS_TOPLEVEL(surface))
-        gdk_wayland_toplevel_set_application_id(GDK_TOPLEVEL(surface), app_id);
+static gpointer identity_fetch_worker(gpointer data) {
+    IdentityFetch *job = data;
+    char *meta_path = g_strdup_printf("C:/Windows/Temp/winferry-apps/%u.meta", job->pid);
+    char *icon_path = g_strdup_printf("C:/Windows/Temp/winferry-apps/%u.icon", job->pid);
+    for (int attempt = 0; attempt < 20; attempt++) {
+        char *err = NULL;
+        if (wf_qga_read_guest_file(job->domain, meta_path, &job->meta, &job->meta_len, &err)) {
+            g_free(err);
+            break;
+        }
+        g_free(err);
+        g_usleep(50 * 1000);
+    }
+    if (job->meta) {
+        char *err = NULL;
+        if (!wf_qga_read_guest_file(job->domain, icon_path, &job->icon, &job->icon_len, &err)) {
+            g_clear_pointer(&job->icon, g_free);
+            job->icon_len = 0;
+        }
+        g_free(err);
+    }
+    g_free(meta_path);
+    g_free(icon_path);
+    g_idle_add(identity_fetch_done, job);
+    return NULL;
 }
 
-static const char *apply_window_app_identity(App *app, WinState *st, guint32 pid) {
-    AppIdentity *id = load_app_identity(app, pid);
-    if (!id || !id->app_id || !*id->app_id) return NULL;
-    gtk_window_set_icon_name(GTK_WINDOW(st->window), id->app_id);
-    gtk_widget_realize(GTK_WIDGET(st->window));
-    set_window_wayland_app_id(st, id->app_id);
-    return id->app_id;
+static void schedule_identity_fetch(App *app, guint32 pid) {
+    if (!pid) return;
+    if (!g_app_identities) g_app_identities = g_hash_table_new(NULL, NULL);
+    if (!g_app_identity_pending) g_app_identity_pending = g_hash_table_new(NULL, NULL);
+    if (g_hash_table_contains(g_app_identity_pending, GUINT_TO_POINTER(pid))) return;
+    AppIdentity *cached = g_hash_table_lookup(g_app_identities, GUINT_TO_POINTER(pid));
+    if (cached && cached->app_id && *cached->app_id) return;
+    if (!cached) {
+        cached = g_new0(AppIdentity, 1);
+        g_hash_table_insert(g_app_identities, GUINT_TO_POINTER(pid), cached);
+    }
+    g_hash_table_insert(g_app_identity_pending, GUINT_TO_POINTER(pid), GINT_TO_POINTER(1));
+    IdentityFetch *job = g_new0(IdentityFetch, 1);
+    job->app = app;
+    job->pid = pid;
+    job->domain = g_strdup(app->settings.domain ? app->settings.domain : "win10-phys");
+    GThread *th = g_thread_new("winferry-identity", identity_fetch_worker, job);
+    g_thread_unref(th);
+}
+
+/* Apply cached identity immediately; otherwise show the window first and fetch metadata/icon
+ * from the guest on a worker thread so QGA and disk I/O never block window presentation. */
+static void wf_identity_apply_or_fetch(App *app, WinState *st, guint32 pid) {
+    if (!g_app_identities) g_app_identities = g_hash_table_new(NULL, NULL);
+    AppIdentity *cached = g_hash_table_lookup(g_app_identities, GUINT_TO_POINTER(pid));
+    if (cached && cached->app_id && *cached->app_id) {
+        apply_identity_to_window(st, cached);
+        return;
+    }
+    schedule_identity_fetch(app, pid);
 }
 
 /* ---------------- IME ---------------- */
@@ -552,8 +640,9 @@ static gboolean on_map_cb(GtkWidget *widget, gpointer data) {
     (void)widget;
     WinState *st = data;
     {
-        AppIdentity *aid = load_app_identity(st->app, st->ev.pid);
-        if (aid && aid->app_id && *aid->app_id) set_window_wayland_app_id(st, aid->app_id);
+        AppIdentity *aid = g_app_identities
+            ? g_hash_table_lookup(g_app_identities, GUINT_TO_POINTER(st->ev.pid)) : NULL;
+        if (aid && aid->app_id && *aid->app_id) apply_identity_to_window(st, aid);
     }
     gtk_im_context_set_client_widget(st->im, st->picture);
     gtk_widget_grab_focus(st->picture);
@@ -753,7 +842,7 @@ void wf_ensure_window(App *app, const WfEvent *ev, gboolean retry) {
     g_signal_connect(sc, "scroll", G_CALLBACK(on_scroll), st);
     gtk_widget_add_controller(pic, sc);
 
-    apply_window_app_identity(app, st, ev->pid);
+    wf_identity_apply_or_fetch(app, st, ev->pid);
     gtk_window_present(GTK_WINDOW(w));
     wf_app_command(app, WF_CMD_CAPTURE_START, wid, 0, 0, 0, 0);
 

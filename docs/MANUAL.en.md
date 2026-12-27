@@ -162,6 +162,12 @@ clients never create duplicate host windows for the same Windows HWND.
 
 ### Rendering and Resize Behavior
 
+- Application launch from the control center or global shortcut uses the forwarding client's
+  local Unix socket and the guest agent's direct `ShellExecuteExW` path; the legacy QGA
+  scheduled-task launcher remains only as a fallback when the client is not running/ready.
+- Application metadata/icons are written asynchronously under
+  `C:\Windows\Temp\winferry-apps\` on the guest and fetched off the GTK main thread after
+  the window is presented, so taskbar identity work never delays first display.
 - The host window border follows the pointer/compositor immediately.
 - Windows window geometry is synchronized through shared-memory commands. Bursty resize
   targets are coalesced so the Windows window jumps to the newest requested size instead of
@@ -216,8 +222,8 @@ process/parent application.
 - Main config: `~/.config/WinFerry/winferry.conf` (`GKeyFile`, sections `[general]`,
   `[launch]`, `[usb]`).
 - Match terms: `~/.config/winferry-appcenter/match_terms.txt` (kept for compatibility).
-- Client state/log: `~/.local/state/winferry-appcenter/client.log`, `client.pid`, and the
-  single-instance lock `client.lock`.
+- Client state/log: `~/.local/state/winferry-appcenter/client.log`, `client.pid`, the
+  single-instance lock `client.lock`, and the control-center IPC socket `client.sock`.
 - Guest taskbar lease state (temporary): `C:\Windows\Temp\winferry-taskbar-state.txt`;
   removed after the taskbar is restored.
 - Generated app desktop entries/icons: `~/.local/share/applications/winferry-*.desktop`,

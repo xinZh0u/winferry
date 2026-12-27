@@ -156,7 +156,7 @@ typedef struct WfJson {
 Windows AWE 缓冲区是 16384 个 4 KiB 物理页。代理把每页的物理页号（PFN）写成文本：
 
 ```text
-magic=WFBUF001 version=2 buffer_id=1 pages=16384 ...
+magic=WFBUF001 version=3 buffer_id=1 pages=16384 ...
 0 0x1a
 1 0x2b
 ...
@@ -807,7 +807,7 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
    - `g_buf`：AWE 缓冲区基地址；`g_ctl`：指向缓冲区偏移 0 的 `WfControl*`；
    - `g_wins`：HWND → `WinInfo`（标题、类名、rect、client origin、flags、caret 等）。
 2. **环操作**：`evt_push`、`cmd_pop`、`input_pop`、`frame_push`，以及事件/帧填充辅助（`fill_event` 等）。注意它们都是单生产者/单消费者或加锁保护。
-3. **逐应用身份与图标（Linux 任务栏）**：代理对新出现的顶层窗口调用 `ensure_app_files(pid)`，读取进程 exe 路径、版本资源 `FileDescription`（显示名）和 `PrivateExtractIconsW`/`ExtractIconExW` 图标，写到 guest 共享目录 `D:\winferry\run\apps\<pid>.meta`（`name=`/`id=`）与 `<pid>.icon`（`WFICON1` 头 + 32 位 BGRA 像素）；客户端在 `wf_ensure_window()` 里通过 QGA 读取这两个文件，生成 `~/.local/share/applications/winferry-<exe>.desktop` 和 `~/.local/share/icons/hicolor/64x64/apps/winferry-<exe>.png`，并在 Wayland 下通过 `gdk_wayland_toplevel_set_application_id()` 把每个窗口的 `xdg_toplevel.app_id` 设为对应 Windows 应用的 id，使 GNOME/Ubuntu 任务栏显示该应用的名称和图标（而不是统一的 `org.winferry.Client` 齿轮图标）；同一 PID 的身份会缓存复用，对话框共享父进程身份。
+3. **逐应用身份与图标（Linux 任务栏）**：代理对新出现的顶层窗口调用 `ensure_app_files(pid)`，读取进程 exe 路径、版本资源 `FileDescription`（显示名）和 `PrivateExtractIconsW`/`ExtractIconExW` 图标，写到 guest 本地目录 `C:\Windows\Temp\winferry-apps\<pid>.meta`（`name=`/`id=`）与 `<pid>.icon`（`WFICON1` 头 + 32 位 BGRA 像素）；代理用后台线程先写 icon 再原子写 meta，watcher 不等它完成就推送 `WINDOW_ADD`；客户端先 present 窗口，再由 `winferry-identity` 工作线程通过 QGA 异步读取这两个文件，生成 `~/.local/share/applications/winferry-<exe>.desktop` 和 `~/.local/share/icons/hicolor/64x64/apps/winferry-<exe>.png`，并在 Wayland 下通过 `gdk_wayland_toplevel_set_application_id()` 把每个窗口的 `xdg_toplevel.app_id` 设为对应 Windows 应用的 id，使 GNOME/Ubuntu 任务栏显示该应用的名称和图标（而不是统一的 `org.winferry.Client` 齿轮图标）；同一 PID 的身份会缓存复用，对话框共享父进程身份。
 3. **窗口跟踪 `watcher_thread`**：
    - 每 120ms 枚举顶层可见窗口并过滤 popup/dialog/tooltip 等；
    - 对每个窗口读 `GetWindowRect`、`GetClientRect`、`ClientToScreen`、`DwmGetWindowAttribute`、`GetGUIThreadInfo().rcCaret`、DPI 等；
@@ -847,6 +847,7 @@ typedef struct { gboolean present; UsbDevice dev; AutoRule rule; } UsbRow;
      - `WF_CMD_WINDOW_MINIMIZE` → `ShowWindow(SW_MINIMIZE)`；
      - `WF_CMD_WINDOW_FOCUS` → `force_foreground`；
      - `WF_CMD_WINDOW_RESTORE` → 在 `g_wins_cs` + `g_transition_gen` 保护下若窗口最小化或最大化则 `ShowWindow(SW_RESTORE)`，释放任务栏租约（恢复原 auto-hide 状态），立刻 `get_window_info` + 推 `WINDOW_UPDATE`；
+     - `WF_CMD_LAUNCH_APP` → 从 `WfControl.launch_path` 复制 UTF-8 快捷方式路径，在后台线程 `CoInitializeEx + ShellExecuteExW` 启动（不阻塞主命令循环）；
      - `WF_CMD_WINDOW_MAXIMIZE` → 若 `flags & WF_CMDF_ZOOM_TASKBAR` 则先获取任务栏租约（持久化原状态、临时开启 auto-hide、等工作区变为整屏），窗口已最大化时先 `SW_RESTORE` 再 `SW_MAXIMIZE` 以应用新工作区，随后立刻推 `WINDOW_UPDATE`；
      - `WF_CMD_CLIENT_HEARTBEAT`/`WF_CMD_CLIENT_SHUTDOWN` 按 session token 维护/释放租约；`--taskbar-watchdog` 子进程在代理被强杀时恢复状态文件并清理；
      - `WF_CMD_WINDOW_SET_RECT`：主命令循环每次批量弹出命令，同一 HWND 的多条 `SET_RECT` 只保留最新一条（跳过旧目标），避免重窗口追赶过期尺寸；校验宽高 ≥120/80，如果最小化或最大化先 `SW_RESTORE`，然后 `SetWindowPos(hwnd, NULL, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE)`，记录 before/after 日志；
