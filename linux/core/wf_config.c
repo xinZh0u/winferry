@@ -143,6 +143,12 @@ void wf_settings_load(WfSettings *s) {
             s->forward_all_windows = g_key_file_get_boolean(kf, "launch", "forwardAllWindows", NULL);
         if (g_key_file_has_key(kf, "launch", "minimizeOnLaunch", NULL))
             s->minimize_on_launch = g_key_file_get_boolean(kf, "launch", "minimizeOnLaunch", NULL);
+        if (g_key_file_has_key(kf, "hotkey", "enabled", NULL))
+            s->hotkey_enabled = g_key_file_get_boolean(kf, "hotkey", "enabled", NULL);
+        if ((v = g_key_file_get_string(kf, "hotkey", "accelerator", NULL))) { g_free(s->hotkey_accel); s->hotkey_accel = v; }
+        if ((v = g_key_file_get_string(kf, "hotkey", "appName", NULL))) { g_free(s->hotkey_app_name); s->hotkey_app_name = v; }
+        if ((v = g_key_file_get_string(kf, "hotkey", "appLnk", NULL))) { g_free(s->hotkey_app_lnk); s->hotkey_app_lnk = v; }
+        if ((v = g_key_file_get_string(kf, "hotkey", "appTarget", NULL))) { g_free(s->hotkey_app_target); s->hotkey_app_target = v; }
     } else {
         /* One-time migration from the old Qt appcenter QSettings file. */
         char *old = wf_home_subpath(".config/WinFerry/winferry-appcenter.conf");
@@ -169,6 +175,11 @@ gboolean wf_settings_save(const WfSettings *s) {
     g_key_file_set_boolean(kf, "launch", "windowsTitlebar", s->windows_titlebar);
     g_key_file_set_boolean(kf, "launch", "forwardAllWindows", s->forward_all_windows);
     g_key_file_set_boolean(kf, "launch", "minimizeOnLaunch", s->minimize_on_launch);
+    g_key_file_set_boolean(kf, "hotkey", "enabled", s->hotkey_enabled);
+    g_key_file_set_string(kf, "hotkey", "accelerator", s->hotkey_accel ? s->hotkey_accel : "");
+    g_key_file_set_string(kf, "hotkey", "appName", s->hotkey_app_name ? s->hotkey_app_name : "");
+    g_key_file_set_string(kf, "hotkey", "appLnk", s->hotkey_app_lnk ? s->hotkey_app_lnk : "");
+    g_key_file_set_string(kf, "hotkey", "appTarget", s->hotkey_app_target ? s->hotkey_app_target : "");
     gsize len = 0;
     char *data = g_key_file_to_data(kf, &len, NULL);
     gboolean ok = wf_write_file_atomic(path, data, len);
@@ -181,6 +192,10 @@ gboolean wf_settings_save(const WfSettings *s) {
 void wf_settings_clear(WfSettings *s) {
     g_clear_pointer(&s->domain, g_free);
     g_clear_pointer(&s->repo_dir, g_free);
+    g_clear_pointer(&s->hotkey_accel, g_free);
+    g_clear_pointer(&s->hotkey_app_name, g_free);
+    g_clear_pointer(&s->hotkey_app_lnk, g_free);
+    g_clear_pointer(&s->hotkey_app_target, g_free);
 }
 
 char *wf_legacy_usb_rules_base64(void) {

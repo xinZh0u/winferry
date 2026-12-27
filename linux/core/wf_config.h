@@ -16,6 +16,11 @@ typedef struct {
     gboolean windows_titlebar; /* borderless forwarding showing Windows titlebar */
     gboolean forward_all_windows; /* ignore title/class match terms and forward every window */
     gboolean minimize_on_launch;
+    gboolean hotkey_enabled;  /* GNOME global shortcut launches hotkey_app_lnk */
+    char *hotkey_accel;       /* GTK/GNOME accelerator, e.g. "<Control><Alt>k" */
+    char *hotkey_app_name;    /* display name stored for match terms */
+    char *hotkey_app_lnk;     /* Windows .lnk shortcut path */
+    char *hotkey_app_target;  /* resolved executable target for match terms */
 } WfSettings;
 
 char *wf_config_dir(void);        /* ~/.config/WinFerry */

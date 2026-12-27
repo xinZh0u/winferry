@@ -82,6 +82,11 @@ struct Control {
     GtkWidget *set_titlebar;
     GtkWidget *set_forward_all;
     GtkWidget *set_minimize;
+    GtkWidget *set_hotkey_enable;
+    GtkWidget *set_hotkey_app;
+    GtkWidget *set_hotkey_entry;
+    GtkWidget *set_hotkey_record;
+    gboolean hotkey_capturing;
 
     /* USB page (owned by usb.c) */
     GtkWidget *usb_page;
@@ -112,6 +117,11 @@ gboolean control_is_managed_client_running(Control *c, char **out_cmdline);
 /* apps.c */
 GtkWidget *control_apps_page_new(Control *c);
 void control_apps_refresh(Control *c);
+gboolean control_launch_windows_shortcut(const char *domain, const char *lnk,
+                                         char **window_title, char **error);
+void control_add_app_match_terms(Control *c, const char *name, const char *lnk,
+                                 const char *target, const char *title);
+void control_apps_update_hotkey_choices(Control *c);
 
 /* usb.c */
 GtkWidget *control_usb_page_new(Control *c);

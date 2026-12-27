@@ -123,6 +123,11 @@ Settings edits:
 - **Forward all Windows windows** (`--forward-all` for the client): ignores title/class match
   terms and forwards every eligible normal top-level Windows window, including console windows.
 - Minimize the control center after launching an application.
+- **Global shortcut launch**: choose a Windows application from the app list, record a shortcut
+  (for example `<Control><Alt>k`), and enable global shortcut launching. The control center
+  registers a GNOME custom keybinding that runs `winferry-control --launch-hotkey`; the
+  shortcut launches the selected application and starts the forwarding client even when the
+  control center window is closed.
 
 Changing the titlebar mode, the forward-all switch, or the VM name restarts a running
 forwarding client automatically.

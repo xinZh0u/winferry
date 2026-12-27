@@ -9,11 +9,16 @@
 #define _GNU_SOURCE
 #include "control.h"
 
+#include <gio/gio.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+
+#define WF_HOTKEY_SCHEMA "org.gnome.settings-daemon.plugins.media-keys"
+#define WF_HOTKEY_CHILD_SCHEMA "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding"
+#define WF_HOTKEY_PATH "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/winferry-hotkey/"
 
 void control_append_log(Control *c, const char *fmt, ...) {
     va_list ap;
@@ -51,6 +56,102 @@ void control_set_status(Control *c, const char *fmt, ...) {
     g_free(raw);
     if (c->status_label) gtk_label_set_text(GTK_LABEL(c->status_label), msg);
     g_free(msg);
+}
+
+static void show_settings_alert(Control *c, const char *title, const char *detail) {
+    if (!c->window) return;
+    GtkAlertDialog *dlg = gtk_alert_dialog_new("%s", title);
+    gtk_alert_dialog_set_detail(dlg, detail);
+    gtk_alert_dialog_show(dlg, c->window);
+    g_object_unref(dlg);
+}
+
+static gboolean hotkey_accel_valid(const char *accel) {
+    if (!accel || !*accel) return FALSE;
+    const char *p = accel;
+    int mods = 0;
+    while (*p == '<') {
+        const char *e = strchr(p, '>');
+        if (!e) return FALSE;
+        size_t n = (size_t)(e - p - 1);
+        if (n == 7 && !g_ascii_strncasecmp(p + 1, "Control", n)) mods |= 1;
+        else if (n == 3 && !g_ascii_strncasecmp(p + 1, "Alt", n)) mods |= 2;
+        else if (n == 5 && !g_ascii_strncasecmp(p + 1, "Shift", n)) mods |= 4;
+        else if (n == 5 && !g_ascii_strncasecmp(p + 1, "Super", n)) mods |= 8;
+        else if (n == 4 && !g_ascii_strncasecmp(p + 1, "Meta", n)) mods |= 16;
+        else if (n == 7 && !g_ascii_strncasecmp(p + 1, "Primary", n)) mods |= 1;
+        else return FALSE;
+        p = e + 1;
+    }
+    if (!*p || strpbrk(p, " \t\r\n")) return FALSE;
+    if (mods == 0 && !(p[0] == 'F' && p[1] >= '1' && p[1] <= '9')) return FALSE;
+    return TRUE;
+}
+
+static gboolean hotkey_gnome_available(void) {
+    GSettingsSchemaSource *src = g_settings_schema_source_get_default();
+    if (!src) return FALSE;
+    GSettingsSchema *a = g_settings_schema_source_lookup(src, WF_HOTKEY_SCHEMA, TRUE);
+    GSettingsSchema *b = g_settings_schema_source_lookup(src, WF_HOTKEY_CHILD_SCHEMA, TRUE);
+    gboolean ok = a && b;
+    if (a) g_settings_schema_unref(a);
+    if (b) g_settings_schema_unref(b);
+    return ok;
+}
+
+/* Register or remove our GNOME custom keybinding from winferry.conf. The command invokes
+ * this same executable in headless --launch-hotkey mode, so the shortcut works even when
+ * the control-center window is not open. */
+static gboolean hotkey_apply_gnome(Control *c, gboolean verbose) {
+    gboolean enabled = c->settings.hotkey_enabled && c->settings.hotkey_accel &&
+                       *c->settings.hotkey_accel && c->settings.hotkey_app_lnk &&
+                       *c->settings.hotkey_app_lnk && hotkey_accel_valid(c->settings.hotkey_accel);
+    if (!hotkey_gnome_available()) {
+        if (verbose && enabled)
+            control_append_log(c, "当前桌面未提供 GNOME media-keys 全局快捷键接口，无法注册快捷键");
+        return FALSE;
+    }
+    GSettings *mk = g_settings_new(WF_HOTKEY_SCHEMA);
+    if (!mk) return FALSE;
+    gchar **cur = g_settings_get_strv(mk, "custom-keybindings");
+    GPtrArray *paths = g_ptr_array_new_with_free_func(g_free);
+    for (gchar **p = cur; p && *p; p++) {
+        if (strcmp(*p, WF_HOTKEY_PATH) != 0) g_ptr_array_add(paths, g_strdup(*p));
+    }
+    g_strfreev(cur);
+    if (enabled) g_ptr_array_add(paths, g_strdup(WF_HOTKEY_PATH));
+    g_ptr_array_add(paths, NULL);
+    g_settings_set_strv(mk, "custom-keybindings", (const gchar *const *)paths->pdata);
+    g_ptr_array_free(paths, TRUE);
+
+    GSettings *ck = g_settings_new_with_path(WF_HOTKEY_CHILD_SCHEMA, WF_HOTKEY_PATH);
+    if (ck) {
+        if (enabled) {
+            char *exe = g_file_read_link("/proc/self/exe", NULL);
+            if (!exe) exe = g_strdup("winferry-control");
+            char *qexe = g_shell_quote(exe);
+            char *cmd = g_strdup_printf("%s --launch-hotkey", qexe);
+            g_settings_set_string(ck, "name", "WinFerry 快捷键启动");
+            g_settings_set_string(ck, "command", cmd);
+            g_settings_set_string(ck, "binding", c->settings.hotkey_accel);
+            g_free(cmd); g_free(qexe); g_free(exe);
+        } else {
+            g_settings_reset(ck, "binding");
+            g_settings_reset(ck, "command");
+            g_settings_reset(ck, "name");
+        }
+        g_object_unref(ck);
+    }
+    g_settings_sync();
+    g_object_unref(mk);
+    if (verbose) {
+        if (enabled)
+            control_append_log(c, "已注册全局快捷键: %s → %s", c->settings.hotkey_accel,
+                               c->settings.hotkey_app_name ? c->settings.hotkey_app_name : c->settings.hotkey_app_lnk);
+        else
+            control_append_log(c, "已关闭全局快捷键启动");
+    }
+    return TRUE;
 }
 
 static gboolean is_client_cmdline(const char *cmd) {
@@ -198,6 +299,38 @@ gboolean control_ensure_client_running(Control *c) {
     return ok;
 }
 
+/* Headless entry point used by the GNOME global shortcut: launch the configured Windows
+ * application and make sure the forwarding client is running, without opening a GUI. */
+static int hotkey_launch_headless(void) {
+    WfSettings s;
+    wf_settings_load(&s);
+    if (!s.hotkey_app_lnk || !*s.hotkey_app_lnk) {
+        fprintf(stderr, "WinFerry hotkey: no application configured\n");
+        wf_settings_clear(&s);
+        return 1;
+    }
+    char *title = NULL, *err = NULL;
+    const char *domain = s.domain && *s.domain ? s.domain : "win10-phys";
+    gboolean ok = control_launch_windows_shortcut(domain, s.hotkey_app_lnk, &title, &err);
+    if (!ok) {
+        fprintf(stderr, "WinFerry hotkey launch failed: %s\n", err ? err : "unknown error");
+        g_free(title); g_free(err);
+        wf_settings_clear(&s);
+        return 1;
+    }
+    Control tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.settings = s;
+    control_add_app_match_terms(&tmp, s.hotkey_app_name ? s.hotkey_app_name : "",
+                                s.hotkey_app_lnk,
+                                s.hotkey_app_target ? s.hotkey_app_target : "",
+                                title ? title : "");
+    if (s.use_winferry && !control_ensure_client_running(&tmp)) ok = FALSE;
+    g_free(title); g_free(err);
+    wf_settings_clear(&s);
+    return ok ? 0 : 1;
+}
+
 void control_set_forwarding(Control *c, gboolean enabled) {
     if (c->updating_ui) return;
     if (c->settings.use_winferry == enabled) {
@@ -228,6 +361,20 @@ void control_set_forwarding(Control *c, gboolean enabled) {
 static void on_settings_save(GtkButton *btn, gpointer data) {
     (void)btn;
     Control *c = data;
+    const char *hk_lnk = c->set_hotkey_app
+        ? gtk_combo_box_get_active_id(GTK_COMBO_BOX(c->set_hotkey_app)) : NULL;
+    const char *hk_accel_raw = c->set_hotkey_entry
+        ? gtk_editable_get_text(GTK_EDITABLE(c->set_hotkey_entry)) : "";
+    char *hk_accel = g_strstrip(g_strdup(hk_accel_raw ? hk_accel_raw : ""));
+    gboolean hk_on = c->set_hotkey_enable && gtk_check_button_get_active(GTK_CHECK_BUTTON(c->set_hotkey_enable));
+    if (hk_on && ((!hk_lnk || !*hk_lnk) || !hotkey_accel_valid(hk_accel))) {
+        control_append_log(c, "快捷键设置无效：请选择应用并录制包含 Ctrl/Alt/Super 等修饰键的快捷键");
+        show_settings_alert(c, "快捷键设置无效",
+                            "请选择要启动的应用，并录制一个包含 Ctrl、Alt 或 Super 等修饰键的快捷键（例如 Control+Alt+K）。");
+        g_free(hk_accel);
+        return;
+    }
+    gboolean had_hk = c->settings.hotkey_enabled;
     WfSettings old;
     wf_settings_defaults(&old);
     old.domain = g_strdup(c->settings.domain);
@@ -246,9 +393,31 @@ static void on_settings_save(GtkButton *btn, gpointer data) {
     c->settings.windows_titlebar = gtk_check_button_get_active(GTK_CHECK_BUTTON(c->set_titlebar));
     c->settings.forward_all_windows = gtk_check_button_get_active(GTK_CHECK_BUTTON(c->set_forward_all));
     c->settings.minimize_on_launch = gtk_check_button_get_active(GTK_CHECK_BUTTON(c->set_minimize));
+
+    c->settings.hotkey_enabled = hk_on;
+    g_free(c->settings.hotkey_accel);
+    c->settings.hotkey_accel = g_strdup(hk_accel);
+    if (hk_lnk && *hk_lnk) {
+        AppInfo *sel = NULL;
+        for (guint i = 0; i < c->apps->len; i++) {
+            AppInfo *a = g_ptr_array_index(c->apps, i);
+            if (!strcmp(a->lnk, hk_lnk)) { sel = a; break; }
+        }
+        if (sel) {
+            g_free(c->settings.hotkey_app_name); c->settings.hotkey_app_name = g_strdup(sel->name);
+            g_free(c->settings.hotkey_app_target); c->settings.hotkey_app_target = g_strdup(sel->target);
+            g_free(c->settings.hotkey_app_lnk); c->settings.hotkey_app_lnk = g_strdup(sel->lnk);
+        } else if (!c->settings.hotkey_app_lnk || strcmp(c->settings.hotkey_app_lnk, hk_lnk) != 0) {
+            g_free(c->settings.hotkey_app_name); c->settings.hotkey_app_name = g_strdup(hk_lnk);
+            g_free(c->settings.hotkey_app_target); c->settings.hotkey_app_target = g_strdup("");
+            g_free(c->settings.hotkey_app_lnk); c->settings.hotkey_app_lnk = g_strdup(hk_lnk);
+        }
+    }
+    g_free(hk_accel);
     wf_settings_save(&c->settings);
     control_update_hints(c);
     control_append_log(c, "设置已保存");
+    hotkey_apply_gnome(c, hk_on || had_hk);
 
     gboolean was_running = control_is_managed_client_running(c, NULL);
     gboolean turned_on = !old.use_winferry && c->settings.use_winferry;
@@ -274,6 +443,74 @@ static void on_settings_save(GtkButton *btn, gpointer data) {
         control_apps_refresh(c);
     }
     wf_settings_clear(&old);
+}
+
+static gboolean is_modifier_keyval(guint keyval) {
+    switch (keyval) {
+    case GDK_KEY_Control_L: case GDK_KEY_Control_R:
+    case GDK_KEY_Shift_L: case GDK_KEY_Shift_R:
+    case GDK_KEY_Alt_L: case GDK_KEY_Alt_R:
+    case GDK_KEY_Super_L: case GDK_KEY_Super_R:
+    case GDK_KEY_Meta_L: case GDK_KEY_Meta_R:
+    case GDK_KEY_Hyper_L: case GDK_KEY_Hyper_R:
+    case GDK_KEY_Caps_Lock: case GDK_KEY_Num_Lock:
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+static void hotkey_cancel_capture(Control *c) {
+    c->hotkey_capturing = FALSE;
+    if (c->set_hotkey_record) gtk_button_set_label(GTK_BUTTON(c->set_hotkey_record), "录制快捷键");
+}
+
+static gboolean on_hotkey_key_pressed(GtkEventControllerKey *controller, guint keyval,
+                                      guint keycode, GdkModifierType state, gpointer data) {
+    (void)controller; (void)keycode;
+    Control *c = data;
+    if (!c || !c->hotkey_capturing) return FALSE;
+    if (keyval == GDK_KEY_Escape) {
+        hotkey_cancel_capture(c);
+        return TRUE;
+    }
+    if (is_modifier_keyval(keyval)) return TRUE;
+    GdkModifierType mods = state & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SHIFT_MASK |
+                                    GDK_SUPER_MASK | GDK_META_MASK);
+    if (mods == 0 && !(keyval >= GDK_KEY_F1 && keyval <= GDK_KEY_F35)) {
+        if (c->set_hotkey_record)
+            gtk_button_set_label(GTK_BUTTON(c->set_hotkey_record), "需 Ctrl/Alt/Super+键，Esc 取消");
+        return TRUE;
+    }
+    GString *acc = g_string_new(NULL);
+    if (mods & GDK_CONTROL_MASK) g_string_append(acc, "<Control>");
+    if (mods & GDK_ALT_MASK) g_string_append(acc, "<Alt>");
+    if (mods & GDK_SHIFT_MASK) g_string_append(acc, "<Shift>");
+    if (mods & GDK_SUPER_MASK) g_string_append(acc, "<Super>");
+    if (mods & GDK_META_MASK) g_string_append(acc, "<Meta>");
+    guint lower = gdk_keyval_to_lower(keyval);
+    const char *name = gdk_keyval_name(lower);
+    if (!name || !*name) name = gdk_keyval_name(keyval);
+    if (!name || !*name) { g_string_free(acc, TRUE); return TRUE; }
+    g_string_append(acc, name);
+    if (hotkey_accel_valid(acc->str)) {
+        gtk_editable_set_text(GTK_EDITABLE(c->set_hotkey_entry), acc->str);
+        if (c->set_hotkey_enable) gtk_check_button_set_active(GTK_CHECK_BUTTON(c->set_hotkey_enable), TRUE);
+        hotkey_cancel_capture(c);
+    }
+    g_string_free(acc, TRUE);
+    return TRUE;
+}
+
+static void on_hotkey_record_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    Control *c = data;
+    if (c->hotkey_capturing) {
+        hotkey_cancel_capture(c);
+        return;
+    }
+    c->hotkey_capturing = TRUE;
+    gtk_button_set_label(GTK_BUTTON(c->set_hotkey_record), "请按快捷键…（Esc 取消）");
 }
 
 static GtkWidget *settings_page_new(Control *c) {
@@ -329,6 +566,49 @@ static GtkWidget *settings_page_new(Control *c) {
     gtk_label_set_wrap(GTK_LABEL(note), TRUE);
     gtk_widget_add_css_class(note, "dim-label");
     gtk_box_append(GTK_BOX(page), note);
+
+    GtkWidget *hk_title = gtk_label_new(NULL);
+    gtk_label_set_markup(GTK_LABEL(hk_title), "<b>快捷键启动</b>");
+    gtk_widget_set_halign(hk_title, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(page), hk_title);
+
+    c->set_hotkey_enable = gtk_check_button_new_with_label("启用全局快捷键启动选定应用");
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(c->set_hotkey_enable), c->settings.hotkey_enabled);
+    gtk_box_append(GTK_BOX(page), c->set_hotkey_enable);
+
+    GtkWidget *hk_grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(hk_grid), 8);
+    gtk_grid_set_column_spacing(GTK_GRID(hk_grid), 12);
+    GtkWidget *hk_l1 = gtk_label_new("启动应用:");
+    gtk_widget_set_halign(hk_l1, GTK_ALIGN_START);
+    c->set_hotkey_app = gtk_combo_box_text_new();
+    gtk_widget_set_hexpand(c->set_hotkey_app, TRUE);
+    gtk_widget_set_tooltip_text(c->set_hotkey_app, "选择按下全局快捷键时要启动的 Windows 应用");
+    gtk_grid_attach(GTK_GRID(hk_grid), hk_l1, 0, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(hk_grid), c->set_hotkey_app, 1, 0, 1, 1);
+
+    GtkWidget *hk_l2 = gtk_label_new("快捷键:");
+    gtk_widget_set_halign(hk_l2, GTK_ALIGN_START);
+    GtkWidget *hk_hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    c->set_hotkey_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(c->set_hotkey_entry), "<Control><Alt>k");
+    gtk_editable_set_text(GTK_EDITABLE(c->set_hotkey_entry), c->settings.hotkey_accel ? c->settings.hotkey_accel : "");
+    gtk_widget_set_hexpand(c->set_hotkey_entry, TRUE);
+    gtk_widget_set_tooltip_text(c->set_hotkey_entry, "GNOME 快捷键格式，例如 <Control><Alt>k；可点击右侧按钮录制");
+    gtk_box_append(GTK_BOX(hk_hbox), c->set_hotkey_entry);
+    c->set_hotkey_record = gtk_button_new_with_label("录制快捷键");
+    g_signal_connect(c->set_hotkey_record, "clicked", G_CALLBACK(on_hotkey_record_clicked), c);
+    gtk_box_append(GTK_BOX(hk_hbox), c->set_hotkey_record);
+    gtk_grid_attach(GTK_GRID(hk_grid), hk_l2, 0, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(hk_grid), hk_hbox, 1, 1, 1, 1);
+    gtk_box_append(GTK_BOX(page), hk_grid);
+
+    GtkWidget *hk_note = gtk_label_new("全局快捷键通过 GNOME 自定义快捷键实现，即使控制中心未打开也能启动所选应用；示例：<Control><Alt>k。");
+    gtk_widget_set_halign(hk_note, GTK_ALIGN_START);
+    gtk_label_set_wrap(GTK_LABEL(hk_note), TRUE);
+    gtk_widget_add_css_class(hk_note, "dim-label");
+    gtk_box_append(GTK_BOX(page), hk_note);
+    control_apps_update_hotkey_choices(c);
 
     GtkWidget *save = gtk_button_new_with_label("保存设置");
     gtk_widget_set_halign(save, GTK_ALIGN_START);
@@ -462,12 +742,20 @@ static void on_activate(GtkApplication *app, gpointer data) {
 
     control_update_hints(c);
     control_append_log(c, "控制中心已启动，虚拟机: %s", c->settings.domain ? c->settings.domain : "?");
+    GtkEventController *hotkey_keys = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(hotkey_keys, GTK_PHASE_CAPTURE);
+    g_signal_connect(hotkey_keys, "key-pressed", G_CALLBACK(on_hotkey_key_pressed), c);
+    gtk_widget_add_controller(GTK_WIDGET(c->window), hotkey_keys);
+    hotkey_apply_gnome(c, FALSE);
     gtk_window_present(c->window);
     g_timeout_add(180, initial_refresh_cb, c);
 }
 
 int main(int argc, char **argv) {
     wf_log_init("winferry-control");
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--launch-hotkey")) return hotkey_launch_headless();
+    }
     Control *c = g_new0(Control, 1);
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--search") && i + 1 < argc) c->cli_search = g_strdup(argv[++i]);

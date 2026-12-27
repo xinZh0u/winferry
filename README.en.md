@@ -40,7 +40,9 @@ this repository contains the current implementation only.
     visible so rules can be reviewed or removed.
   - **Settings**: libvirt domain name, repository directory, window-forwarding toggle, native
     Windows titlebar mode, a "forward all Windows windows" switch (ignores application match
-    terms), and minimize-on-launch behavior.
+    terms), minimize-on-launch behavior, and an optional global shortcut that launches a
+    selected Windows application through GNOME custom keybindings (works even when the control
+    center window is closed).
 - **Forwarding client**:
   - Linux-native titlebars by default; `--windows-titlebar` renders a borderless host window
     showing the full Windows titlebar and menu bar.

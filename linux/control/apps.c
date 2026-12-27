@@ -266,8 +266,8 @@ static void add_match_terms(Control *c, GPtrArray *new_terms) {
  * wrapped in a temporary scheduled task because QGA commands run in Session 0 and cannot create
  * desktop windows; the outer helper polls for the first new foreground window and returns its
  * title/class/pid. */
-static gboolean launch_windows_shortcut(const char *domain, const char *lnk,
-                                        char **window_title, char **error) {
+gboolean control_launch_windows_shortcut(const char *domain, const char *lnk,
+                                         char **window_title, char **error) {
     char *lnk64 = base64_utf8(lnk);
     char *inner = replace_first(WF_PS_LAUNCH_INNER, "%1", lnk64);
     g_free(lnk64);
@@ -321,9 +321,74 @@ static gboolean launch_done_idle(gpointer data);
 
 static gpointer launch_worker(gpointer data) {
     LaunchJob *job = data;
-    job->ok = launch_windows_shortcut(job->domain, job->lnk, &job->title, &job->error);
+    job->ok = control_launch_windows_shortcut(job->domain, job->lnk, &job->title, &job->error);
     g_idle_add(launch_done_idle, job);
     return NULL;
+}
+
+/* Add the display name, executable base name and first window title to the live
+ * match-term file, then refresh the client's matching rules. Shared by the Apps page
+ * and the headless global-hotkey launcher. */
+void control_add_app_match_terms(Control *c, const char *name, const char *lnk,
+                                 const char *target, const char *title) {
+    (void)lnk;
+    GPtrArray *terms = g_ptr_array_new_with_free_func(g_free);
+    if (name && *name) g_ptr_array_add(terms, g_ascii_strdown(name, -1));
+    char *base = strip_exe_ext(target);
+    if (base && *base) g_ptr_array_add(terms, g_ascii_strdown(base, -1));
+    g_free(base);
+    if (title && *title) {
+        char *t = g_strstrip(g_strdup(title));
+        if (*t) g_ptr_array_add(terms, g_ascii_strdown(t, -1));
+        g_free(t);
+    }
+    add_match_terms(c, terms);
+    GString *term_dbg = g_string_new(NULL);
+    for (guint i = 0; i < terms->len; i++) {
+        if (i) g_string_append(term_dbg, ", ");
+        g_string_append(term_dbg, g_ptr_array_index(terms, i));
+    }
+    control_append_log(c, "窗口匹配关键字: %s", term_dbg->str);
+    g_string_free(term_dbg, TRUE);
+    g_ptr_array_free(terms, TRUE);
+}
+
+/* Keep the settings-page application selector populated from the current Windows
+ * app list while preserving the saved/current selection. */
+void control_apps_update_hotkey_choices(Control *c) {
+    if (!c->set_hotkey_app) return;
+    char *saved_lnk = g_strdup(c->settings.hotkey_app_lnk ? c->settings.hotkey_app_lnk : "");
+    char *saved_name = g_strdup(c->settings.hotkey_app_name ? c->settings.hotkey_app_name : "");
+    const char *active = gtk_combo_box_get_active_id(GTK_COMBO_BOX(c->set_hotkey_app));
+    if (active && *active) {
+        g_free(saved_lnk);
+        saved_lnk = g_strdup(active);
+    }
+    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(c->set_hotkey_app));
+    gboolean selected = FALSE;
+    for (guint i = 0; i < c->apps->len; i++) {
+        AppInfo *a = g_ptr_array_index(c->apps, i);
+        gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(c->set_hotkey_app), a->lnk, a->name);
+        if (!selected && saved_lnk && *saved_lnk && !strcmp(a->lnk, saved_lnk)) {
+            gtk_combo_box_set_active_id(GTK_COMBO_BOX(c->set_hotkey_app), a->lnk);
+            selected = TRUE;
+        }
+    }
+    if (!selected && saved_lnk && *saved_lnk) {
+        char *label = (saved_name && *saved_name)
+            ? g_strdup_printf("%s（已保存）", saved_name)
+            : g_strdup(saved_lnk);
+        gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(c->set_hotkey_app), saved_lnk, label);
+        g_free(label);
+        gtk_combo_box_set_active_id(GTK_COMBO_BOX(c->set_hotkey_app), saved_lnk);
+        selected = TRUE;
+    }
+    if (!selected && c->apps->len > 0) {
+        AppInfo *a = g_ptr_array_index(c->apps, 0);
+        gtk_combo_box_set_active_id(GTK_COMBO_BOX(c->set_hotkey_app), a->lnk);
+    }
+    g_free(saved_lnk);
+    g_free(saved_name);
 }
 
 static void launch_job_free(LaunchJob *job) {
@@ -348,25 +413,7 @@ static gboolean launch_done_idle(gpointer data) {
         return G_SOURCE_REMOVE;
     }
 
-    GPtrArray *terms = g_ptr_array_new_with_free_func(g_free);
-    g_ptr_array_add(terms, g_ascii_strdown(job->name, -1));
-    char *base = strip_exe_ext(job->target);
-    g_ptr_array_add(terms, g_ascii_strdown(base, -1));
-    g_free(base);
-    if (job->title && *job->title) {
-        char *t = g_strstrip(g_strdup(job->title));
-        g_ptr_array_add(terms, g_ascii_strdown(t, -1));
-        g_free(t);
-    }
-    add_match_terms(c, terms);
-    GString *term_dbg = g_string_new(NULL);
-    for (guint i = 0; i < terms->len; i++) {
-        if (i) g_string_append(term_dbg, ", ");
-        g_string_append(term_dbg, g_ptr_array_index(terms, i));
-    }
-    control_append_log(c, "窗口匹配关键字: %s", term_dbg->str);
-    g_string_free(term_dbg, TRUE);
-    g_ptr_array_free(terms, TRUE);
+    control_add_app_match_terms(c, job->name, job->lnk, job->target, job->title);
 
     if (c->settings.use_winferry) {
         if (!control_ensure_client_running(c)) {
@@ -478,11 +525,13 @@ void control_apps_refresh(Control *c) {
         }
         g_ptr_array_free(apps, TRUE);
         rebuild_app_list(c);
+        control_apps_update_hotkey_choices(c);
         control_set_status(c, "就绪");
         control_append_log(c, "已加载 %u 个 Windows 软件", c->apps->len);
     } else {
         g_ptr_array_free(apps, TRUE);
         rebuild_app_list(c);
+        control_apps_update_hotkey_choices(c);
         control_set_status(c, "读取 Windows 软件列表失败");
         control_append_log(c, "读取失败: %s", err ? err : "未知错误");
         show_error_async(c, "读取失败", err ? err : "无法读取 Windows 软件列表");
