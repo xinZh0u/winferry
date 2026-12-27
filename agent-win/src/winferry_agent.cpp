@@ -628,9 +628,10 @@ static void capture_gdi_fallback(HWND hwnd, std::shared_ptr<CaptureTask> task, b
     HDC mem = CreateCompatibleDC(ref);
     HBITMAP dib = nullptr, old_dib = nullptr; uint8_t* dib_bits = nullptr;
     int width = 0, height = 0;
-    std::vector<uint8_t> prev, cur;
+    std::vector<uint8_t> last_raw, frame;
+    RECT last_fb{};
     uint32_t sent = 0, dropped = 0;
-    ULONGLONG last_sent = 0, t_start = GetTickCount64();
+    ULONGLONG last_sent = 0, last_change = 0, t_start = GetTickCount64();
     logmsg("capture printwindow start hwnd=%p zoom_only=%d", (void*)hwnd, zoom_only ? 1 : 0);
     while (!task->stop) {
         if (!IsWindow(hwnd) || !IsWindowVisible(hwnd)) break;
@@ -641,7 +642,7 @@ static void capture_gdi_fallback(HWND hwnd, std::shared_ptr<CaptureTask> task, b
         int w = wr.right - wr.left, h = wr.bottom - wr.top;
         int vx = fb.left - wr.left, vy = fb.top - wr.top;
         int vw = fb.right - fb.left, vh = fb.bottom - fb.top;
-        if (w <= 0 || h <= 0 || vw <= 0 || vh <= 0) { Sleep(8); continue; }
+        if (w <= 0 || h <= 0 || vw <= 0 || vh <= 0) { Sleep(40); continue; }
         if (w != width || h != height || !dib) {
             if (dib) {
                 if (old_dib) SelectObject(mem, old_dib);
@@ -653,46 +654,68 @@ static void capture_gdi_fallback(HWND hwnd, std::shared_ptr<CaptureTask> task, b
             bmi.bmiHeader.biPlanes = 1; bmi.bmiHeader.biBitCount = 32; bmi.bmiHeader.biCompression = BI_RGB;
             dib = CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, (void**)&dib_bits, nullptr, 0);
             if (dib) old_dib = (HBITMAP)SelectObject(mem, dib);
-            prev.clear();
+            last_raw.clear();
+            frame.clear();
         }
-        if (!dib || !dib_bits) { Sleep(8); continue; }
+        if (!dib || !dib_bits) { Sleep(40); continue; }
+        if (!EqualRect(&fb, &last_fb)) {
+            last_fb = fb;
+            last_raw.clear();
+            frame.clear();
+        }
         BOOL ok = PrintWindow(hwnd, mem, 2 /* PW_RENDERFULLCONTENT */);
         if (!ok) ok = PrintWindow(hwnd, mem, 0);
         if (ok) {
             const size_t row_bytes = (size_t)width * 4;
             const size_t n = row_bytes * (size_t)height;
-            if (cur.size() != n) cur.resize(n);
-            // Mask alpha to the visible-frame rectangle so frame_push derives the exact visible crop.
-            for (int y = 0; y < height; ++y) {
-                const uint8_t* src = dib_bits + (size_t)y * row_bytes;
-                uint8_t* dst = cur.data() + (size_t)y * row_bytes;
-                memcpy(dst, src, row_bytes);
-                bool inside_y = (y >= vy && y < vy + vh);
-                for (int x = 0; x < width; ++x) {
-                    dst[(size_t)x * 4 + 3] = (inside_y && x >= vx && x < vx + vw) ? 255 : 0;
+            ULONGLONG now = GetTickCount64();
+            /* Compare the raw PrintWindow DIB directly. Only rebuild the alpha-masked
+             * visible frame when the pixels actually changed, avoiding a full 2M-pixel
+             * mask pass every polling iteration. */
+            bool changed = last_raw.size() != n || memcmp(dib_bits, last_raw.data(), n) != 0;
+            if (changed) {
+                last_raw.assign(dib_bits, dib_bits + n);
+                last_change = now;
+                if (frame.size() != n) frame.resize(n);
+                int x0 = vx < 0 ? 0 : vx;
+                int y0 = vy < 0 ? 0 : vy;
+                int x1 = vx + vw > width ? width : vx + vw;
+                int y1 = vy + vh > height ? height : vy + vh;
+                for (int y = 0; y < height; ++y) {
+                    uint8_t* dst = frame.data() + (size_t)y * row_bytes;
+                    if (y < y0 || y >= y1 || x1 <= x0) {
+                        memset(dst, 0, row_bytes);
+                        continue;
+                    }
+                    memcpy(dst, dib_bits + (size_t)y * row_bytes, row_bytes);
+                    if (x0 > 0) memset(dst, 0, (size_t)x0 * 4);
+                    if (x1 < width) memset(dst + (size_t)x1 * 4, 0, (size_t)(width - x1) * 4);
+                    for (int x = x0; x < x1; ++x) dst[(size_t)x * 4 + 3] = 255;
                 }
             }
-            ULONGLONG now = GetTickCount64();
-            bool changed = prev.empty() || memcmp(cur.data(), prev.data(), n) != 0;
-            bool force = task->force.load() && !prev.empty();
+            bool force = task->force.load() && !frame.empty();
             if ((changed || force) && now - last_sent >= 16) {
                 RECT cr{}; GetClientRect(hwnd, &cr);
                 POINT cp{0, 0}; ClientToScreen(hwnd, &cp);
                 uint32_t cx = (uint32_t)(cp.x - fb.left), cy = (uint32_t)(cp.y - fb.top);
                 int32_t mh = query_menu_height(hwnd, fb, cp);
-                uint32_t seq = frame_push((uint64_t)(uintptr_t)hwnd, cur.data(), (uint32_t)width, (uint32_t)height,
+                uint32_t seq = frame_push((uint64_t)(uintptr_t)hwnd, frame.data(), (uint32_t)width, (uint32_t)height,
                                           (uint32_t)vw, (uint32_t)vh, wr, cr, cx, cy,
                                           0, 0, fb.left, fb.top, mh);
                 if (seq) {
                     task->force = false;
-                    prev.swap(cur);
                     last_sent = now; ++sent;
                 } else {
                     task->force = true; ++dropped;
                 }
             }
         }
-        Sleep(8);
+        /* PrintWindow forces the target UI thread to repaint the whole window. Keep
+         * active updates responsive but back off steeply when the window is static,
+         * especially for maximized editors/IDEs where 125 Hz polling pinned a CPU core. */
+        ULONGLONG now2 = GetTickCount64();
+        DWORD sleep_ms = (now2 - last_change < 400) ? 40 : ((now2 - last_change < 1500) ? 100 : 180);
+        Sleep(sleep_ms);
     }
     logmsg("capture printwindow stopped hwnd=%p sent=%u dropped=%u elapsed_ms=%llu", (void*)hwnd, sent, dropped,
            (unsigned long long)(GetTickCount64() - t_start));
