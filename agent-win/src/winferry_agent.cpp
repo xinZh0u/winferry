@@ -42,6 +42,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdint>
@@ -268,10 +269,14 @@ static volatile LONG g_transition_gen = 0;
 // work area becomes the full monitor. The original appbar state is persisted before the
 // change and restored on exit, window close, client heartbeat timeout, or agent restart.
 static const wchar_t* kTaskbarStateFile = L"C:\\Windows\\Temp\\winferry-taskbar-state.txt";
-static CRITICAL_SECTION g_taskbar_cs;
+static std::mutex g_taskbar_mu;
+static std::condition_variable g_taskbar_cv;
 static std::map<HWND, uint32_t> g_fullscreen_wins; /* HWND -> owning client session token */
 static std::map<uint32_t, ULONGLONG> g_client_hb;  /* client session token -> last heartbeat */
-static bool g_taskbar_changed = false;
+static LONG g_taskbar_gen = 1;
+static bool g_taskbar_stop = false;
+static bool g_taskbar_changed = false;          /* worker-owned: we changed auto-hide */
+static bool g_taskbar_orig_was_autohide = false; /* worker-owned: original state already auto-hide */
 static UINT_PTR g_taskbar_orig_state = 0;
 
 static bool write_taskbar_state_file(UINT_PTR state) {
@@ -298,7 +303,7 @@ static void taskbar_wait_workarea(bool want_full) {
             bool full = ww >= sw - 1 && wh >= sh - 1;
             if (full == want_full) return;
         }
-        Sleep(40);
+        Sleep(30);
     }
 }
 
@@ -324,61 +329,108 @@ static void taskbar_recover_stale_state() {
     DeleteFileW(kTaskbarStateFile);
 }
 
-// Caller must hold g_taskbar_cs. Returns true if the taskbar state was actually restored.
-static bool taskbar_restore_locked(const char* reason) {
-    if (!g_taskbar_changed) return false;
-    UINT_PTR orig = g_taskbar_orig_state;
-    g_taskbar_changed = false;
-    g_fullscreen_wins.clear();
-    taskbar_apply_state(orig, false);
-    DeleteFileW(kTaskbarStateFile);
-    logmsg("taskbar auto-hide restored reason=%s state=%llu", reason, (unsigned long long)orig);
-    taskbar_wait_workarea(false);
-    return true;
+static void taskbar_ensure_leases_zoomed(const std::vector<HWND>& leased) {
+    RECT wa{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    for (HWND h : leased) {
+        bool still = false;
+        {
+            std::lock_guard<std::mutex> lk(g_taskbar_mu);
+            still = g_fullscreen_wins.count(h) != 0;
+        }
+        if (!still || !IsWindow(h) || !IsWindowVisible(h) || IsIconic(h)) continue;
+        /* Never SW_RESTORE here: restoring an already-maximized heavy app (Explorer, IDEs)
+         * was the multi-second stall and caused repeated caption-button clicks to bounce.
+         * If Windows already auto-resized the maximized frame to the new work area, do not
+         * even call ShowWindow (which can block on a busy application UI thread). */
+        RECT fb{};
+        if (IsZoomed(h) && SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &fb, sizeof(fb)))) {
+            int fw = fb.right - fb.left, fh = fb.bottom - fb.top;
+            int ww = wa.right - wa.left, wh = wa.bottom - wa.top;
+            if (fw == ww && fh == wh) continue;
+        }
+        ShowWindow(h, SW_MAXIMIZE);
+    }
 }
 
-static bool taskbar_acquire_fullscreen(HWND hwnd, uint32_t owner) {
-    EnterCriticalSection(&g_taskbar_cs);
-    g_fullscreen_wins[hwnd] = owner;
-    g_client_hb[owner] = GetTickCount64();
-    bool toggled = false;
-    if (!g_taskbar_changed) {
-        HWND tb = FindWindowW(L"Shell_TrayWnd", nullptr);
-        if (tb) {
-            APPBARDATA abd{};
-            abd.cbSize = sizeof(abd);
-            abd.hWnd = tb;
-            UINT_PTR orig = (UINT_PTR)SHAppBarMessage(ABM_GETSTATE, &abd);
-            if (!(orig & ABS_AUTOHIDE)) {
-                if (write_taskbar_state_file(orig)) {
-                    g_taskbar_orig_state = orig;
-                    g_taskbar_changed = true;
-                    taskbar_apply_state(orig | ABS_AUTOHIDE, false);
-                    toggled = true;
-                    logmsg("taskbar auto-hide enabled for zoomed hwnd=%p owner=%u orig_state=%llu",
-                           (void*)hwnd, owner, (unsigned long long)orig);
-                    taskbar_wait_workarea(true);
-                } else {
-                    logmsg("taskbar auto-hide skipped: cannot persist original state");
+/* Coalescing taskbar worker: main/watcher threads only update the desired lease map and
+ * wake this thread. Slow SHAppBarMessage/ShowWindow work never blocks input, commands or
+ * window-event delivery, and rapid maximize/restore clicks collapse to the latest state. */
+static void taskbar_worker_thread() {
+    LONG seen_gen = 0;
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(g_taskbar_mu);
+            g_taskbar_cv.wait(lk, [&] { return g_taskbar_stop || g_taskbar_gen != seen_gen; });
+            if (g_taskbar_stop) return;
+        }
+        Sleep(30); /* debounce rapid toggles before touching the shell work area */
+        std::vector<HWND> leased;
+        {
+            std::lock_guard<std::mutex> lk(g_taskbar_mu);
+            if (g_taskbar_stop) return;
+            seen_gen = g_taskbar_gen;
+            for (const auto& kv : g_fullscreen_wins) leased.push_back(kv.first);
+        }
+        if (!leased.empty()) {
+            if (!g_taskbar_changed && !g_taskbar_orig_was_autohide) {
+                HWND tb = FindWindowW(L"Shell_TrayWnd", nullptr);
+                if (tb) {
+                    APPBARDATA abd{};
+                    abd.cbSize = sizeof(abd);
+                    abd.hWnd = tb;
+                    UINT_PTR orig = (UINT_PTR)SHAppBarMessage(ABM_GETSTATE, &abd);
+                    if (!(orig & ABS_AUTOHIDE)) {
+                        if (write_taskbar_state_file(orig)) {
+                            g_taskbar_orig_state = orig;
+                            g_taskbar_changed = true;
+                            taskbar_apply_state(orig | ABS_AUTOHIDE, false);
+                            logmsg("taskbar auto-hide enabled (leases=%zu orig_state=%llu)",
+                                   leased.size(), (unsigned long long)orig);
+                            taskbar_wait_workarea(true);
+                        } else {
+                            logmsg("taskbar auto-hide skipped: cannot persist original state");
+                        }
+                    } else {
+                        g_taskbar_orig_was_autohide = true;
+                        taskbar_wait_workarea(true);
+                    }
                 }
             }
+            taskbar_ensure_leases_zoomed(leased);
+        } else {
+            if (g_taskbar_changed) {
+                UINT_PTR orig = g_taskbar_orig_state;
+                g_taskbar_changed = false;
+                taskbar_apply_state(orig, false);
+                DeleteFileW(kTaskbarStateFile);
+                logmsg("taskbar auto-hide restored state=%llu", (unsigned long long)orig);
+                taskbar_wait_workarea(false);
+            }
+            g_taskbar_orig_was_autohide = false;
         }
     }
-    LeaveCriticalSection(&g_taskbar_cs);
-    return toggled;
 }
 
-static bool taskbar_release_fullscreen(HWND hwnd, const char* reason) {
-    EnterCriticalSection(&g_taskbar_cs);
-    if (hwnd) g_fullscreen_wins.erase(hwnd);
-    bool restored = false;
-    if (g_fullscreen_wins.empty()) restored = taskbar_restore_locked(reason);
-    LeaveCriticalSection(&g_taskbar_cs);
-    return restored;
+static void taskbar_acquire_fullscreen(HWND hwnd, uint32_t owner) {
+    std::lock_guard<std::mutex> lk(g_taskbar_mu);
+    g_fullscreen_wins[hwnd] = owner;
+    g_client_hb[owner] = GetTickCount64();
+    ++g_taskbar_gen;
+    g_taskbar_cv.notify_all();
+}
+
+static void taskbar_release_fullscreen(HWND hwnd, const char* reason) {
+    (void)reason;
+    std::lock_guard<std::mutex> lk(g_taskbar_mu);
+    if (hwnd && g_fullscreen_wins.erase(hwnd) > 0) {
+        ++g_taskbar_gen;
+        g_taskbar_cv.notify_all();
+    }
 }
 
 static void taskbar_note_heartbeat(uint32_t owner, ULONGLONG now) {
-    EnterCriticalSection(&g_taskbar_cs);
+    std::lock_guard<std::mutex> lk(g_taskbar_mu);
     g_client_hb[owner] = now;
     for (auto it = g_client_hb.begin(); it != g_client_hb.end();) {
         bool owns = false;
@@ -386,35 +438,36 @@ static void taskbar_note_heartbeat(uint32_t owner, ULONGLONG now) {
         if (!owns && now - it->second > 60000) it = g_client_hb.erase(it);
         else ++it;
     }
-    LeaveCriticalSection(&g_taskbar_cs);
 }
 
 static void taskbar_check_client_timeout(ULONGLONG now) {
-    EnterCriticalSection(&g_taskbar_cs);
-    if (!g_fullscreen_wins.empty()) {
-        bool removed = false;
-        for (auto it = g_fullscreen_wins.begin(); it != g_fullscreen_wins.end();) {
-            auto hb = g_client_hb.find(it->second);
-            if (hb == g_client_hb.end() || now - hb->second > 5000) {
-                logmsg("taskbar fullscreen owner timeout hwnd=%p owner=%u", (void*)it->first, it->second);
-                it = g_fullscreen_wins.erase(it);
-                removed = true;
-            } else ++it;
-        }
-        if (removed && g_fullscreen_wins.empty()) taskbar_restore_locked("client heartbeat timeout");
+    std::lock_guard<std::mutex> lk(g_taskbar_mu);
+    bool removed = false;
+    for (auto it = g_fullscreen_wins.begin(); it != g_fullscreen_wins.end();) {
+        auto hb = g_client_hb.find(it->second);
+        if (hb == g_client_hb.end() || now - hb->second > 5000) {
+            logmsg("taskbar zoom owner timeout hwnd=%p owner=%u", (void*)it->first, it->second);
+            it = g_fullscreen_wins.erase(it);
+            removed = true;
+        } else ++it;
     }
-    LeaveCriticalSection(&g_taskbar_cs);
+    if (removed) {
+        ++g_taskbar_gen;
+        g_taskbar_cv.notify_all();
+    }
 }
 
 static void taskbar_release_session(uint32_t owner) {
-    EnterCriticalSection(&g_taskbar_cs);
+    std::lock_guard<std::mutex> lk(g_taskbar_mu);
     bool removed = false;
     for (auto it = g_fullscreen_wins.begin(); it != g_fullscreen_wins.end();) {
         if (it->second == owner) { it = g_fullscreen_wins.erase(it); removed = true; }
         else ++it;
     }
-    if (removed && g_fullscreen_wins.empty()) taskbar_restore_locked("client shutdown");
-    LeaveCriticalSection(&g_taskbar_cs);
+    if (removed) {
+        ++g_taskbar_gen;
+        g_taskbar_cv.notify_all();
+    }
 }
 
 static int run_taskbar_watchdog(unsigned long pid) {
@@ -463,9 +516,11 @@ static void taskbar_spawn_watchdog() {
 }
 
 static void taskbar_atexit_cleanup() {
-    EnterCriticalSection(&g_taskbar_cs);
-    taskbar_restore_locked("agent exit");
-    LeaveCriticalSection(&g_taskbar_cs);
+    if (!g_taskbar_changed) return;
+    UINT_PTR orig = g_taskbar_orig_state;
+    g_taskbar_changed = false;
+    taskbar_apply_state(orig, false);
+    DeleteFileW(kTaskbarStateFile);
 }
 
 /* Shell/desktop chrome and transient composition helpers are not user applications. Console
@@ -1651,10 +1706,10 @@ int main(int argc, char** argv) {
     HMODULE hWgc = LoadLibraryW(L"GraphicsCapture.dll");
     logmsg("=== winferry-agent starting pid=%lu ===", (unsigned long)GetCurrentProcessId());
     logmsg("GraphicsCapture.dll pinned=%d", hWgc ? 1 : 0);
-    InitializeCriticalSection(&g_taskbar_cs);
     atexit(taskbar_atexit_cleanup);
     taskbar_recover_stale_state();
     taskbar_spawn_watchdog();
+    std::thread(taskbar_worker_thread).detach();
 
     if (!enable_privilege(SE_LOCK_MEMORY_NAME)) {
         logmsg("ERROR: cannot enable SeLockMemoryPrivilege (err=%lu). Run from admin account with Lock pages in memory right.", (unsigned long)GetLastError());
@@ -1757,9 +1812,6 @@ int main(int argc, char** argv) {
                     EnterCriticalSection(&g_wins_cs);
                     InterlockedIncrement(&g_transition_gen);
                     if (IsIconic(hwnd) || IsZoomed(hwnd)) ShowWindow(hwnd, SW_RESTORE);
-                    /* Restore the guest geometry before restoring the taskbar work area so
-                     * the normal window is not transiently reported as maximized at the old
-                     * work area. */
                     taskbar_release_fullscreen(hwnd, "restore");
                     logmsg("window restore hwnd=%p iconic=%d zoomed=%d", (void*)hwnd,
                            (int)(IsIconic(hwnd) != FALSE), (int)(IsZoomed(hwnd) != FALSE));
@@ -1775,20 +1827,17 @@ int main(int argc, char** argv) {
                 }
                 case WF_CMD_WINDOW_MAXIMIZE: {
                     if (!IsWindow(hwnd)) break;
+                    bool zoombar = (cmd.flags & WF_CMDF_ZOOM_TASKBAR) != 0;
+                    if (zoombar) taskbar_acquire_fullscreen(hwnd, (uint32_t)cmd.a);
+                    else taskbar_release_fullscreen(hwnd, "normal maximize");
                     EnterCriticalSection(&g_wins_cs);
                     InterlockedIncrement(&g_transition_gen);
-                    bool zoombar = (cmd.flags & WF_CMDF_ZOOM_TASKBAR) != 0;
-                    uint32_t owner = (uint32_t)cmd.a;
-                    bool tb_changed = zoombar
-                        ? taskbar_acquire_fullscreen(hwnd, owner)
-                        : taskbar_release_fullscreen(hwnd, "normal maximize");
                     if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
-                    /* The work area changed, so an already-maximized window must be
-                     * restored and re-maximized to pick up the new monitor bounds. */
-                    if (tb_changed && IsZoomed(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+                    /* Never SW_RESTORE an already-maximized window: the taskbar worker
+                     * re-maximizes leased windows asynchronously after the work area changes. */
                     ShowWindow(hwnd, SW_MAXIMIZE);
-                    logmsg("window maximize hwnd=%p taskbar=%s taskbar_changed=%d iconic=%d zoomed=%d",
-                           (void*)hwnd, zoombar ? "auto-hide" : "normal", tb_changed ? 1 : 0,
+                    logmsg("window maximize hwnd=%p taskbar=%s iconic=%d zoomed=%d",
+                           (void*)hwnd, zoombar ? "auto-hide" : "normal",
                            (int)(IsIconic(hwnd) != FALSE), (int)(IsZoomed(hwnd) != FALSE));
                     WinInfo wi;
                     if (get_window_info(hwnd, wi)) {
@@ -1798,6 +1847,14 @@ int main(int argc, char** argv) {
                     }
                     InterlockedIncrement(&g_transition_gen);
                     LeaveCriticalSection(&g_wins_cs);
+                    break;
+                }
+                case WF_CMD_TASKBAR_SYNC: {
+                    if (!IsWindow(hwnd)) break;
+                    if (cmd.flags & WF_CMDF_ZOOM_TASKBAR)
+                        taskbar_acquire_fullscreen(hwnd, (uint32_t)cmd.a);
+                    else
+                        taskbar_release_fullscreen(hwnd, "taskbar sync release");
                     break;
                 }
                 case WF_CMD_WINDOW_SET_RECT: {

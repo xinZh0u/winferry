@@ -27,7 +27,7 @@ extern "C" {
 
 #define WF_PROTO_MAGIC_CTL   "WFCTL001"
 #define WF_PROTO_MAGIC_BUF   "WFBUF001"
-#define WF_PROTO_VERSION     3u
+#define WF_PROTO_VERSION     4u
 #define WF_PAGE_SIZE         4096u
 #define WF_AWE_SIZE_MB       64u
 #define WF_AWE_SIZE_BYTES    (WF_AWE_SIZE_MB * 1024u * 1024u)
@@ -99,6 +99,7 @@ extern "C" {
 #define WF_CMD_CLIENT_HEARTBEAT 10u /* periodic client liveness for fullscreen/taskbar cleanup */
 #define WF_CMD_CLIENT_SHUTDOWN 11u  /* graceful client exit: release taskbar leases owned by a=session token */
 #define WF_CMD_LAUNCH_APP     12u  /* launch UTF-8 shortcut path stored at WF_CTL_LAUNCH_PATH */
+#define WF_CMD_TASKBAR_SYNC   13u  /* acquire (WF_CMDF_ZOOM_TASKBAR) / release taskbar lease only; no window action */
 
 /* WfCommand.flags for window commands */
 #define WF_CMDF_ZOOM_TASKBAR  0x1u /* host window is maximized/fullscreen: temporarily auto-hide Windows taskbar */

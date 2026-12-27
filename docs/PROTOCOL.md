@@ -39,7 +39,7 @@ host_addr  = mmap_base + page_off[page_index] + in_page
 | 偏移 | 字段 | 说明 |
 | --- | --- | --- |
 | 0 | `char magic[8]` | 固定 `"WFCTL001"` |
-| 8 | `uint32_t version` | 协议版本，当前 3（`WfEvent` 增补 DWM 可见帧/工作区字段；`WfControl` 增补启动快捷方式槽） |
+| 8 | `uint32_t version` | 协议版本，当前 4（增补仅同步任务栏租约的命令 `WF_CMD_TASKBAR_SYNC`） |
 | 12 | `uint32_t page_size` | 4096 |
 | 16 | `uint32_t total_pages` | AWE 总页数 16384 |
 | 20 | `uint32_t buffer_id` | 代理缓冲区 ID（当前 1） |
@@ -152,6 +152,7 @@ typedef struct WfCommand {
 | `WF_CMD_CLIENT_HEARTBEAT` | 10 | 客户端每秒发送的存活心跳；`a`=客户端 session token，代理按 token 在窗口租约丢失 5 秒后恢复任务栏 |
 | `WF_CMD_CLIENT_SHUTDOWN` | 11 | 客户端正常退出时释放 `a`=session token 拥有的全部任务栏租约（不恢复/不关闭窗口） |
 | `WF_CMD_LAUNCH_APP` | 12 | 代理在后台线程用 `ShellExecuteExW` 启动 `WF_CTL_LAUNCH_PATH` 中的快捷方式（控制中心快速启动路径，不经过 QGA/计划任务） |
+| `WF_CMD_TASKBAR_SYNC` | 13 | 只申请/释放任务栏租约（`flags & WF_CMDF_ZOOM_TASKBAR` 为申请，否则释放；`a`=session token），不调用 `ShowWindow`，避免 guest 顶部最大化/还原按钮产生窗口状态回环 |
 
 `window_id == 0` 只对 `HELLO`、`CAPTURE_*`、心跳/退出等全局命令有意义；其余窗口命令对 0 无操作。`flags` 在 `WF_CMD_WINDOW_MAXIMIZE` 中使用 `WF_CMDF_ZOOM_TASKBAR`（0x1）：客户端最大化或全屏宿主窗口时临时 auto-hide Windows 任务栏，让 `rcWork == rcMonitor`；退出最大化/全屏或客户端消失后恢复原任务栏状态。
 
@@ -221,7 +222,7 @@ typedef struct WfFrameDesc {
 代理把 AWE 物理页号写到 `C:\Windows\Temp\winferry-shm.txt`（临时文件 + `MoveFileEx` 原子替换），格式：
 
 ```text
-magic=WFBUF001 version=3 buffer_id=1 pages=16384 page_size=4096 size_mb=64 pid=<agent_pid>
+magic=WFBUF001 version=4 buffer_id=1 pages=16384 page_size=4096 size_mb=64 pid=<agent_pid>
 0 0x<pfn0>
 1 0x<pfn1>
 ...

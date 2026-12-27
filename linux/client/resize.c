@@ -463,8 +463,10 @@ void wf_set_guest_maximized(WinState *st, gboolean maximized) {
     else {
         if (was_fullscreen || had_lease) {
             /* The guest restored itself while the host was zoomed: release the taskbar
-             * lease explicitly so the Windows taskbar is never left auto-hidden. */
-            wf_app_command(st->app, WF_CMD_WINDOW_RESTORE, st->wid, 0, 0, 0, 0);
+             * lease only. Never send SW_RESTORE back to Windows here, otherwise repeated
+             * caption-button clicks queue window toggles and make the window bounce. */
+            wf_app_command_flags(st->app, WF_CMD_TASKBAR_SYNC, 0, st->wid,
+                                 (int32_t)st->app->session_id, 0, 0, 0);
             if (was_fullscreen) gtk_window_unfullscreen(GTK_WINDOW(st->window));
         }
         if (gtk_window_is_maximized(GTK_WINDOW(st->window)))
@@ -595,14 +597,14 @@ void wf_handle_host_window_state(WinState *st, gboolean host_maximized, gboolean
     }
     st->host_fullscreen = host_fullscreen;
     if (!st->taskbar_lease) {
-        /* The guest maximized itself first (Windows titlebar maximize button/double-click)
-         * and the host toplevel is now zoomed: acquire the taskbar auto-hide lease and ask
-         * Windows to re-maximize to the full monitor so the frame is not letterboxed. */
+        /* The guest maximized itself first (Windows caption button/double-click) and the
+         * host toplevel is now zoomed: acquire only the taskbar auto-hide lease asynchronously.
+         * The guest window is already maximized, so do not send another ShowWindow command
+         * back to Windows (that caused multi-second restore/re-maximize stalls and toggling). */
         st->taskbar_lease = TRUE;
+        st->guest_maximize_pending = FALSE;
         st->host_align_active = FALSE;
         st->host_align_attempts = 0;
-        st->guest_maximize_pending = TRUE;
-        st->guest_maximize_pending_until_us = now_us() + 1200 * 1000;
         remove_source(&st->fit_timeout);
         remove_source(&st->stall_timeout);
         remove_source(&st->ack_timeout);
@@ -615,9 +617,9 @@ void wf_handle_host_window_state(WinState *st, gboolean host_maximized, gboolean
         st->last_host_interaction_us = now;
         st->ignore_autofit_until_us = now + 800 * 1000;
         st->ignore_configure_until_us = 0;
-        wf_client_log("host %s %#llx -> acquiring guest taskbar lease (auto-hide)",
+        wf_client_log("host %s %#llx -> acquiring taskbar lease only (auto-hide)",
                       host_fullscreen ? "fullscreen" : "maximized", (unsigned long long)st->wid);
-        wf_app_command_flags(st->app, WF_CMD_WINDOW_MAXIMIZE, WF_CMDF_ZOOM_TASKBAR, st->wid,
+        wf_app_command_flags(st->app, WF_CMD_TASKBAR_SYNC, WF_CMDF_ZOOM_TASKBAR, st->wid,
                              (int32_t)st->app->session_id, 0, 0, 0);
         wf_update_content_fit(st);
     }

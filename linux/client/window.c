@@ -898,6 +898,11 @@ void wf_handle_window_update(App *app, const WfEvent *ev) {
     if (minimized && !st->guest_minimized) {
         st->guest_minimized = TRUE;
         wf_client_log("guest minimized %#llx -> minimizing Linux window", (unsigned long long)wid);
+        if (st->taskbar_lease) {
+            st->taskbar_lease = FALSE;
+            wf_app_command_flags(app, WF_CMD_TASKBAR_SYNC, 0, wid,
+                                 (int32_t)app->session_id, 0, 0, 0);
+        }
         wf_app_command(app, WF_CMD_CAPTURE_STOP, wid, 0, 0, 0, 0);
         gtk_window_minimize(GTK_WINDOW(st->window));
     } else if (!minimized && st->guest_minimized) {
@@ -906,10 +911,18 @@ void wf_handle_window_update(App *app, const WfEvent *ev) {
         wf_app_command(app, WF_CMD_CAPTURE_START, wid, 0, 0, 0, 0);
         gtk_window_unminimize(GTK_WINDOW(st->window));
         gtk_window_present(GTK_WINDOW(st->window));
+        if (st->guest_maximized) {
+            GtkWindow *win = GTK_WINDOW(st->window);
+            wf_handle_host_window_state(st, gtk_window_is_maximized(win),
+                                        gtk_window_is_fullscreen(win));
+        }
     }
     gboolean maximized = (ev->flags & WF_EVTF_MAXIMIZED) != 0;
     if (maximized) st->guest_maximize_pending = FALSE;
-    if (maximized != st->guest_maximized) {
+    /* Minimizing a maximized Windows window clears IsZoomed() while iconic; do not treat
+     * that as a genuine restore, otherwise the host unmaximizes/re-maximizes on every
+     * minimize/restore cycle and releases the taskbar lease unnecessarily. */
+    if (!minimized && maximized != st->guest_maximized) {
         gboolean transient_restore = !maximized && st->guest_maximized &&
             st->guest_maximize_pending &&
             g_get_monotonic_time() < st->guest_maximize_pending_until_us;
