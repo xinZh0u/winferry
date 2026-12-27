@@ -608,7 +608,7 @@ static void rebuild_usb_list(Control *c, GPtrArray *rows, GHashTable *fwd) {
     GtkWidget *child;
     while ((child = gtk_widget_get_first_child(c->usb_list)))
         gtk_list_box_remove(GTK_LIST_BOX(c->usb_list), child);
-    for (guint i = 0; i < c->usb_rows->len; i++) usb_row_free(g_ptr_array_index(c->usb_rows, i));
+    /* usb_rows owns its rows through usb_row_free; set_size frees the elements once. */
     g_ptr_array_set_size(c->usb_rows, 0);
 
     c->usb_updating = TRUE;

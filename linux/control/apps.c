@@ -468,7 +468,7 @@ void control_apps_refresh(Control *c) {
     GPtrArray *apps = g_ptr_array_new_with_free_func(app_info_free);
     char *err = NULL;
     gboolean ok = fetch_windows_apps(c, c->settings.domain, apps, &err);
-    for (guint i = 0; i < c->apps->len; i++) app_info_free(g_ptr_array_index(c->apps, i));
+    /* c->apps owns its AppInfo entries through app_info_free. */
     g_ptr_array_set_size(c->apps, 0);
     if (ok) {
         for (guint i = 0; i < apps->len; i++) {
