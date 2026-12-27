@@ -138,8 +138,12 @@ client debugging:
 winferry-client --match notepad --domain win10-phys --windows-titlebar
 ```
 
-Only one forwarding client should consume the shared agent rings at a time. See
-[docs/MANUAL.en.md](docs/MANUAL.en.md) for the complete usage and troubleshooting guide.
+Only one forwarding client can consume the shared agent rings at a time: `winferry-client`
+holds an exclusive `client.lock` and exits if another instance is already running, while
+`winferry-control` detects/adopts unmanaged client processes (scanning `/proc` as a fallback
+when `client.pid` is stale) and stops all existing clients before restarting with new
+settings. See [docs/MANUAL.en.md](docs/MANUAL.en.md) for the complete usage and troubleshooting
+guide.
 
 ## Documentation
 

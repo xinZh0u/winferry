@@ -10,10 +10,13 @@
 #include "wf_client.h"
 #include "wf_util.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <glib-unix.h>
@@ -230,8 +233,43 @@ static void print_usage(const char *argv0) {
         argv0);
 }
 
+
+static int g_instance_lock_fd = -1;
+static gboolean acquire_single_instance_lock(App *app) {
+    (void)app;
+    char *state_dir = g_build_filename(g_get_user_state_dir(), "winferry-appcenter", NULL);
+    if (g_mkdir_with_parents(state_dir, 0755) != 0) {
+        wf_client_log("cannot create state directory %s: %s", state_dir, g_strerror(errno));
+        g_free(state_dir);
+        return TRUE; /* Do not break environments without a writable state dir. */
+    }
+    char *lock_path = g_build_filename(state_dir, "client.lock", NULL);
+    int fd = g_open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        wf_client_log("cannot open client lock %s: %s", lock_path, g_strerror(errno));
+        g_free(lock_path); g_free(state_dir);
+        return TRUE;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        wf_client_log("another winferry-client instance is already running (%s); exiting",
+                      errno == EWOULDBLOCK ? "lock held" : g_strerror(errno));
+        close(fd);
+        g_free(lock_path); g_free(state_dir);
+        return FALSE;
+    }
+    if (ftruncate(fd, 0) == 0) {
+        char buf[32];
+        int n = g_snprintf(buf, sizeof(buf), "%d\n", (int)getpid());
+        (void)!write(fd, buf, (size_t)n);
+    }
+    g_instance_lock_fd = fd;
+    g_free(lock_path); g_free(state_dir);
+    return TRUE;
+}
+
 int main(int argc, char **argv) {
     wf_log_init("winferry-client");
+    if (!acquire_single_instance_lock(NULL)) return 0;
     App *app = g_new0(App, 1);
     wf_settings_load(&app->settings);
     app->socket_path = NULL;

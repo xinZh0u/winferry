@@ -10,6 +10,7 @@
 #include "control.h"
 
 #include <gio/gio.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -155,22 +156,71 @@ static gboolean hotkey_apply_gnome(Control *c, gboolean verbose) {
 }
 
 static gboolean is_client_cmdline(const char *cmd) {
-    return cmd && strstr(cmd, "winferry-client") != NULL;
+    if (!cmd || !*cmd) return FALSE;
+    /* Check argv[0]'s basename so an unrelated process that merely mentions
+     * "winferry-client" in an argument is never mistaken for a forwarding client. */
+    size_t n = strcspn(cmd, " ");
+    char *first = g_strndup(cmd, n);
+    char *base = g_path_get_basename(first);
+    gboolean ok = g_str_has_prefix(base, "winferry-client");
+    g_free(base);
+    g_free(first);
+    return ok;
+}
+
+/* Older/manual clients (or hotkey launches racing with the GUI) may not be recorded in
+ * client.pid. Scan /proc as a fallback so the control center never leaves an untracked
+ * client consuming the guest rings next to a newly spawned managed client. */
+static GArray *find_running_clients(void) {
+    GArray *pids = g_array_new(FALSE, FALSE, sizeof(pid_t));
+    GDir *dir = g_dir_open("/proc", 0, NULL);
+    if (!dir) return pids;
+    const char *name;
+    pid_t self = getpid();
+    while ((name = g_dir_read_name(dir)) != NULL) {
+        char *end = NULL;
+        long v = strtol(name, &end, 10);
+        if (!end || *end || v <= 0 || v > INT_MAX) continue;
+        pid_t pid = (pid_t)v;
+        if (pid == self || !wf_pid_alive(pid)) continue;
+        char *cmd = wf_proc_cmdline(pid);
+        if (is_client_cmdline(cmd)) g_array_append_val(pids, pid);
+        g_free(cmd);
+    }
+    g_dir_close(dir);
+    return pids;
 }
 
 gboolean control_is_managed_client_running(Control *c, char **out_cmdline) {
     (void)c;
     char *pid_path = wf_client_pid_path();
-    pid_t pid = 0;
+    pid_t recorded = 0;
     gboolean ok = FALSE;
-    if (wf_read_pid_file(pid_path, &pid) && wf_pid_alive(pid)) {
-        char *cmd = wf_proc_cmdline(pid);
+    if (wf_read_pid_file(pid_path, &recorded) && recorded > 0 && wf_pid_alive(recorded)) {
+        char *cmd = wf_proc_cmdline(recorded);
         if (is_client_cmdline(cmd)) {
             ok = TRUE;
             if (out_cmdline) *out_cmdline = cmd; else g_free(cmd);
-        } else {
-            g_free(cmd);
+            g_free(pid_path);
+            return TRUE;
         }
+        g_free(cmd);
+    }
+    if (!ok) {
+        GArray *pids = find_running_clients();
+        if (pids->len > 0) {
+            pid_t pid = g_array_index(pids, pid_t, 0);
+            char *cmd = wf_proc_cmdline(pid);
+            if (is_client_cmdline(cmd)) {
+                ok = TRUE;
+                /* Adopt the unmanaged instance so later stop/restart operations target it. */
+                wf_write_pid_file(pid_path, pid);
+                if (out_cmdline) *out_cmdline = cmd; else g_free(cmd);
+            } else {
+                g_free(cmd);
+            }
+        }
+        g_array_free(pids, TRUE);
     }
     g_free(pid_path);
     return ok;
@@ -178,20 +228,34 @@ gboolean control_is_managed_client_running(Control *c, char **out_cmdline) {
 
 void control_stop_managed_client(Control *c) {
     char *pid_path = wf_client_pid_path();
+    GArray *pids = g_array_new(FALSE, FALSE, sizeof(pid_t));
     pid_t pid = 0;
-    if (wf_read_pid_file(pid_path, &pid) && wf_pid_alive(pid)) {
+    if (wf_read_pid_file(pid_path, &pid) && pid > 0 && wf_pid_alive(pid)) {
         char *cmd = wf_proc_cmdline(pid);
-        if (is_client_cmdline(cmd)) {
-            kill(pid, SIGTERM);
-            for (int i = 0; i < 20; i++) {
-                if (!wf_pid_alive(pid)) break;
-                g_usleep(50 * 1000);
-            }
-            if (wf_pid_alive(pid)) kill(pid, SIGKILL);
-            control_append_log(c, "已停止 WinFerry 转发客户端 (pid %d)", (int)pid);
-        }
+        if (is_client_cmdline(cmd)) g_array_append_val(pids, pid);
         g_free(cmd);
     }
+    GArray *found = find_running_clients();
+    for (guint i = 0; i < found->len; i++) {
+        pid_t p = g_array_index(found, pid_t, i);
+        gboolean dup = FALSE;
+        for (guint j = 0; j < pids->len; j++)
+            if (g_array_index(pids, pid_t, j) == p) { dup = TRUE; break; }
+        if (!dup) g_array_append_val(pids, p);
+    }
+    g_array_free(found, TRUE);
+    for (guint i = 0; i < pids->len; i++) {
+        pid_t p = g_array_index(pids, pid_t, i);
+        if (!wf_pid_alive(p)) continue;
+        kill(p, SIGTERM);
+        for (int k = 0; k < 20; k++) {
+            if (!wf_pid_alive(p)) break;
+            g_usleep(50 * 1000);
+        }
+        if (wf_pid_alive(p)) kill(p, SIGKILL);
+        control_append_log(c, "已停止 WinFerry 转发客户端 (pid %d)", (int)p);
+    }
+    g_array_free(pids, TRUE);
     unlink(pid_path);
     g_free(pid_path);
 }

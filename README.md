@@ -33,6 +33,7 @@ WinFerry 已经切换为原生程序：
   - IBus/libpinyin 输入法组合输入，候选窗锚定 Windows `GetGUIThreadInfo().rcCaret`。
   - 剪贴板纯文本双向同步（支持中文 UTF-8）。
   - 键盘快捷键（Ctrl/Alt 组合、Shift+方向键选择文本、F1–F12 等）与鼠标/滚轮输入。
+  - 单实例保护：`winferry-client` 使用 `client.lock` 独占锁，第二个实例会直接退出；控制中心在启动/重启客户端前会扫描并接管或停止已有客户端（包括未写入 `client.pid` 的手动实例），避免两个客户端为同一 Windows 窗口创建重复宿主窗口。
 
 ## 目录结构
 

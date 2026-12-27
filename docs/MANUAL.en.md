@@ -153,8 +153,12 @@ Typical options:
 - `--windows-titlebar`: borderless host window that displays the complete Windows window
   including its own titlebar and menu bar.
 
-Only one forwarding client should consume the guest rings at a time. Running two clients
-simultaneously causes them to compete for events/frames and input.
+Only one forwarding client can consume the guest rings at a time. `winferry-client` enforces
+this with an exclusive lock in `~/.local/state/winferry-appcenter/client.lock`: a second
+instance logs "another winferry-client instance is already running" and exits immediately.
+`winferry-control` also scans running processes and adopts or stops existing clients (even a
+manually started one missing from `client.pid`) before launching a managed instance, so two
+clients never create duplicate host windows for the same Windows HWND.
 
 ### Rendering and Resize Behavior
 
@@ -212,7 +216,8 @@ process/parent application.
 - Main config: `~/.config/WinFerry/winferry.conf` (`GKeyFile`, sections `[general]`,
   `[launch]`, `[usb]`).
 - Match terms: `~/.config/winferry-appcenter/match_terms.txt` (kept for compatibility).
-- Client state/log: `~/.local/state/winferry-appcenter/client.log` and `client.pid`.
+- Client state/log: `~/.local/state/winferry-appcenter/client.log`, `client.pid`, and the
+  single-instance lock `client.lock`.
 - Guest taskbar lease state (temporary): `C:\Windows\Temp\winferry-taskbar-state.txt`;
   removed after the taskbar is restored.
 - Generated app desktop entries/icons: `~/.local/share/applications/winferry-*.desktop`,
